@@ -19,9 +19,9 @@ CoPet 是一个 local-first 的桌面宠物客户端，面向 AI Agent CLI 工�
 ## 系统形态
 
 ```text
-Agent CLI hooks
-  └─ 短生命周期 shell/plugin 调用
-      └─ localhost event endpoint
+Agent CLI / Desktop hooks
+  └─ 跨平台 fail-open shim（`CoPet hook <agent> <event>`）或原生插件
+      └─ localhost `/v1/events` endpoint
           └─ Rust runtime core
               ├─ Agent adapter manager
               ├─ 事件归一化与宠物状态派生
@@ -34,7 +34,7 @@ Tauri 应用是唯一长期运行的进程。Agent CLI 只知道调用本地 hel
 
 ## Runtime 事件模型
 
-CoPet 把 Agent 活动看成一条小型事件流：提交提示、工具开始、工具结束、等待权限、会话停止、会话错误。各 Agent 专属的事件名会在 runtime 边界被转换为这组通用词表。
+CoPet 把 Agent 活动看成一条小型事件流：提交提示、模型思考、工具开始、工具完成、非终态工具失败、等待权限或提问回答、回合中断、会话完成与会话错误。各 Agent 专属的事件名会在 runtime 边界通过 `CoPet hook` 原生子命令或插件转换为这组通用词表。
 
 Rust Core 负责状态派生。它把事件映射成 thinking、editing、inspecting、waiting、celebrating、failed 等稳定 UI 概念。前端再把这些 Agent 派生状态与本地互动状态组合起来，例如悬停、点击、长按、拖拽和 idle 行为。
 
@@ -46,7 +46,7 @@ Rust Core 负责状态派生。它把事件映射成 thinking、editing、inspec
 
 共享 manager 负责 adapter 周围的工程策略：安全备份、尽可能原子写入、可执行文件检测、repair 即重新安装、首次启动时一次性自动安装。新增 Agent 时，理想情况是新增一个 adapter 和对应测试，而不是改宠物渲染或设置架构。
 
-当前 adapters 覆盖 Claude Code、Codex、Antigravity、OpenCode、Cursor、Copilot CLI、Pi、Gemini。
+当前 adapters 覆盖 Claude Code、Codex（含 ChatGPT 桌面端）、Antigravity、Grok Build、OpenCode、Cursor、Copilot CLI 和 Pi。
 
 ## 资源包
 

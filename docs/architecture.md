@@ -19,9 +19,9 @@ The architecture is intentionally modular. Agent integrations, pet packages, sou
 ## System Shape
 
 ```text
-Agent CLI hooks
-  └─ short-lived shell/plugin calls
-      └─ localhost event endpoint
+Agent CLI / Desktop hooks
+  └─ fail-open cross-platform shim (`CoPet hook <agent> <event>`) or plugin
+      └─ localhost `/v1/events` endpoint
           └─ Rust runtime core
               ├─ Agent adapter manager
               ├─ event normalization and pet-state derivation
@@ -34,7 +34,7 @@ The Tauri app is the only long-running process. Agent CLIs only know how to call
 
 ## Runtime Event Model
 
-CoPet treats Agent activity as a small event stream: prompt submitted, tool started, tool finished, permission waiting, session stopped, and session errored. Adapter-specific event names are converted into this common vocabulary at the runtime boundary.
+CoPet treats Agent activity as a small event stream: prompt submitted, model thinking, tool started, tool finished, non-terminal tool failed, permission or question waiting, turn interrupted, session stopped, and session errored. Adapter-specific event names are converted into this common vocabulary at the runtime boundary via `CoPet hook` or native plugins.
 
 The Rust core owns state derivation. It maps events to durable UI concepts such as thinking, editing, inspecting, waiting, celebrating, or failed. The frontend then composes those Agent-derived states with local interaction state such as hover, click, long-press, drag, and idle behavior.
 
@@ -46,7 +46,7 @@ Each supported Agent is implemented as an adapter. The adapter knows where that 
 
 The shared manager handles the engineering policy around adapters: safe backups, atomic writes where possible, executable detection, repair as reinstall, and one-time auto-install on first launch. Adding a new Agent should mean adding one adapter and tests, not changing the pet renderer or settings architecture.
 
-Current adapters cover Claude Code, Codex, Antigravity, OpenCode, Cursor, Copilot CLI, Pi, and Gemini.
+Current adapters cover Claude Code, Codex (including ChatGPT Desktop), Antigravity, Grok Build, OpenCode, Cursor, Copilot CLI, and Pi.
 
 ## Resource Packages
 

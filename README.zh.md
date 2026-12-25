@@ -2,7 +2,7 @@
   <img src="./public/pet.png" alt="CoPet logo" width="120" />
   <h1>CoPet</h1>
   <p><strong>给 AI Agent 会话配一只会动的桌面宠物。</strong></p>
-  <p>CoPet 使用兼容 Codex 的宠物包，实时感知 Claude Code、Codex、Antigravity、OpenCode、Cursor、Copilot CLI、Pi 和 Gemini 的提示、工具调用、等待、完成与错误状态，让宠物在桌面上跟着工作节奏做出反应。</p>
+  <p>CoPet 使用兼容 Codex 的宠物包，实时感知 Claude Code、Codex、Antigravity、Grok Build、OpenCode、Cursor、Copilot CLI 和 Pi 的提示、模型思考、工具调用、等待、完成与错误状态，让宠物在桌面上跟着工作节奏做出反应。</p>
 </div>
 
 ![CoPet](./public/banner.zh.png)
@@ -47,7 +47,7 @@
 ## 主要功能
 
 - 宠物会实时响应 Agent 的提示、工具调用、等待、完成和错误状态。
-- 支持 Claude Code、Codex、Antigravity、OpenCode、Cursor、Copilot CLI、Pi 和 Gemini。
+- 支持 Claude Code、Codex、Antigravity、Grok Build、OpenCode、Cursor、Copilot CLI 和 Pi（涵盖终端 CLI 与桌面客户端）。
 - 自带多款宠物，也可以导入兼容 Codex 的宠物包。
 - 互动丰富：悬停、单击、双击、快速连击抚摸、长按、拖拽反应，以及原生右键菜单。
 - 支持全局音效包，也支持宠物自带的交互音效和 Agent 状态音效。
@@ -105,14 +105,14 @@ $skill-installer install all CoPet skills from https://github.com/ChanceYu/CoPet
 
 | Agent | 集成方式 | 默认配置路径 |
 | --- | --- | --- |
-| Claude Code | JSON hooks | `~/.claude/settings.json` |
-| Codex | JSON hooks + 可信 hook 哈希值 | `~/.codex/hooks.json`, `~/.codex/config.toml` |
+| Claude Code | 异步 JSON hooks | `~/.claude/settings.json` |
+| Codex | 异步 JSON hooks + 可信 hook 哈希值 | `~/.codex/hooks.json`, `~/.codex/config.toml` |
 | Antigravity | JSON hooks | `~/.gemini/config/hooks.json` |
-| OpenCode | JS 插件 + 配置入口 | `~/.config/opencode/plugins/copet.js`, `~/.config/opencode/opencode.json` |
+| Grok Build | JSON hook 文件 | `~/.grok/hooks/copet.json` |
+| OpenCode | V2 目录插件 | `~/.config/opencode/plugins/copet/index.js` |
 | Cursor | JSON hooks | `~/.cursor/hooks.json` |
-| Copilot CLI | JSON hook 文件 | `~/.copilot/hooks/copet.json` |
+| Copilot CLI | 跨平台 JSON hook 文件 | `~/.copilot/hooks/copet.json` |
 | Pi | TypeScript 扩展 | `~/.pi/agent/extensions/copet/index.ts` |
-| Gemini | JSON hooks | `~/.gemini/settings.json` |
 
 ## 快速开始
 
