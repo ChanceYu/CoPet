@@ -141,6 +141,9 @@ const TOKEN_PATH = path.join(RUNTIME_DIR, "event-token");
 const EVENTS_PATH = "/v1/events";
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
 const TIMEOUT_MS = 150;
+const CREDENTIAL_CACHE_TTL_MS = 5000;
+const keepAliveAgent = new http.Agent({ keepAlive: true, maxSockets: 2, keepAliveMsecs: 10000 });
+let cachedTarget: { url: URL; token: string; expiresAt: number } | null = null;
 
 type RuntimePayload = {
   agent: "pi";
@@ -150,9 +153,9 @@ type RuntimePayload = {
   sessionId?: string;
 };
 
-function readText(filePath: string): string {
+async function readTextAsync(filePath: string): Promise<string> {
   try {
-    return fs.readFileSync(filePath, "utf8").trim();
+    return (await fs.promises.readFile(filePath, "utf8")).trim();
   } catch {
     return "";
   }
@@ -233,22 +236,32 @@ function endpointUrl(endpoint: string): URL | undefined {
   return url;
 }
 
-function post(payload: RuntimePayload): Promise<boolean> {
+async function resolveRuntimeTarget(
+  forceRefresh = false,
+): Promise<{ url: URL; token: string; expiresAt: number } | null> {
+  const now = Date.now();
+  if (!forceRefresh && cachedTarget && now < cachedTarget.expiresAt) {
+    return cachedTarget;
+  }
+  const [endpoint, token] = await Promise.all([
+    readTextAsync(ENDPOINT_PATH),
+    readTextAsync(TOKEN_PATH),
+  ]);
+  const url = endpoint && token ? endpointUrl(endpoint) : undefined;
+  if (!url) {
+    cachedTarget = null;
+    return null;
+  }
+  cachedTarget = { url, token, expiresAt: now + CREDENTIAL_CACHE_TTL_MS };
+  return cachedTarget;
+}
+
+function postWithTarget(url: URL, token: string, payload: RuntimePayload): Promise<number> {
   return new Promise((resolve) => {
-    const endpoint = readText(ENDPOINT_PATH);
-    const token = readText(TOKEN_PATH);
-    if (!endpoint || !token) {
-      resolve(false);
-      return;
-    }
-    const url = endpointUrl(endpoint);
-    if (!url) {
-      resolve(false);
-      return;
-    }
     const body = JSON.stringify(payload);
     const req = http.request(
       {
+        agent: keepAliveAgent,
         hostname: url.hostname,
         port: url.port,
         path: `${url.pathname}${url.search}`,
@@ -262,16 +275,28 @@ function post(payload: RuntimePayload): Promise<boolean> {
       },
       (res) => {
         res.resume();
-        resolve((res.statusCode || 0) >= 200 && (res.statusCode || 0) < 300);
+        res.on("end", () => resolve(res.statusCode || 0));
       },
     );
-    req.on("error", () => resolve(false));
+    req.on("error", () => resolve(0));
     req.on("timeout", () => {
       req.destroy();
-      resolve(false);
+      resolve(0);
     });
     req.end(body);
   });
+}
+
+async function post(payload: RuntimePayload): Promise<boolean> {
+  let target = await resolveRuntimeTarget(false);
+  if (!target) return false;
+  let status = await postWithTarget(target.url, target.token, payload);
+  if (status === 0 || status === 401) {
+    target = await resolveRuntimeTarget(true);
+    if (!target) return false;
+    status = await postWithTarget(target.url, target.token, payload);
+  }
+  return status >= 200 && status < 300;
 }
 
 function shouldReport(ctx: ExtensionContext): boolean {

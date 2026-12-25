@@ -238,6 +238,9 @@ import path from "node:path";
 const EVENTS_PATH = "/v1/events";
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
 const TIMEOUT_MS = 200;
+const CREDENTIAL_CACHE_TTL_MS = 5000;
+const keepAliveAgent = new http.Agent({ keepAlive: true, maxSockets: 2, keepAliveMsecs: 10000 });
+let cachedTarget = null;
 
 function endpointUrl(endpoint) {
   let url;
@@ -253,17 +256,38 @@ function endpointUrl(endpoint) {
   return url;
 }
 
-function postJson(endpoint, token, payload) {
-  return new Promise((resolve) => {
-    const url = endpointUrl(endpoint);
+async function resolveRuntimeTarget(forceRefresh = false) {
+  const now = Date.now();
+  if (!forceRefresh && cachedTarget && now < cachedTarget.expiresAt) {
+    return cachedTarget;
+  }
+  const runtime = process.env.COPET_RUNTIME_DIR || path.join(os.homedir(), ".copet", "runtime");
+  try {
+    const [endpointRaw, tokenRaw] = await Promise.all([
+      fs.promises.readFile(path.join(runtime, "event-endpoint"), "utf8"),
+      fs.promises.readFile(path.join(runtime, "event-token"), "utf8"),
+    ]);
+    const endpoint = endpointRaw.trim();
+    const token = tokenRaw.trim();
+    const url = endpoint && token ? endpointUrl(endpoint) : undefined;
     if (!url) {
-      resolve();
-      return;
+      cachedTarget = null;
+      return null;
     }
+    cachedTarget = { url, token, expiresAt: now + CREDENTIAL_CACHE_TTL_MS };
+    return cachedTarget;
+  } catch {
+    cachedTarget = null;
+    return null;
+  }
+}
 
+function postJson(url, token, payload) {
+  return new Promise((resolve) => {
     const body = JSON.stringify(payload);
     const request = http.request(
       {
+        agent: keepAliveAgent,
         hostname: url.hostname,
         port: url.port || 80,
         path: `${url.pathname}${url.search}`,
@@ -277,13 +301,13 @@ function postJson(endpoint, token, payload) {
       },
       (response) => {
         response.resume();
-        response.on("end", resolve);
+        response.on("end", () => resolve(response.statusCode || 0));
       },
     );
-    request.on("error", () => resolve());
+    request.on("error", () => resolve(0));
     request.on("timeout", () => {
       request.destroy();
-      resolve();
+      resolve(0);
     });
     request.end(body);
   });
@@ -317,21 +341,19 @@ function extractPromptText(event) {
 }
 
 async function post(kind, tool, toolInput, sessionId) {
-  const runtime = process.env.COPET_RUNTIME_DIR || path.join(os.homedir(), ".copet", "runtime");
-  let endpoint = "";
-  let token = "";
-  try {
-    endpoint = fs.readFileSync(path.join(runtime, "event-endpoint"), "utf8").trim();
-    token = fs.readFileSync(path.join(runtime, "event-token"), "utf8").trim();
-  } catch {
-    return;
-  }
-  if (!endpoint || !token) return;
+  let target = await resolveRuntimeTarget(false);
+  if (!target) return;
   const payload = { agent: "opencode", kind };
   if (tool) payload.tool = tool;
   if (toolInput) payload.toolInput = toolInput;
   if (sessionId) payload.sessionId = sessionId;
-  await postJson(endpoint, token, payload);
+  const status = await postJson(target.url, target.token, payload);
+  if (status === 0 || status === 401) {
+    target = await resolveRuntimeTarget(true);
+    if (target) {
+      await postJson(target.url, target.token, payload);
+    }
+  }
 }
 
 /** @type {import("@opencode/plugin").Plugin.Definition} */
@@ -402,7 +424,10 @@ export default {
       })();
     }
 
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      keepAliveAgent.destroy();
+    };
   },
 };
 "#

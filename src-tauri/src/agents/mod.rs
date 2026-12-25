@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 use std::{
     env, fs, io,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -12,6 +13,8 @@ pub(crate) const COPET_MARKER: &str = "copet-managed-hook";
 pub(crate) const HELPER_NAME: &str = "copet-hook.sh";
 pub(crate) const HELPER_CMD_NAME: &str = "copet-hook.cmd";
 pub(crate) const HELPER_PS1_NAME: &str = "copet-hook.ps1";
+const MAX_BACKUPS_PER_ADAPTER: usize = 5;
+static NEXT_BACKUP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 static ADAPTERS: [&dyn CliAdapter; 8] = [
     adapters::CLAUDE_CODE,
@@ -408,13 +411,12 @@ impl AgentManager {
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("config");
-        let path = self
-            .copet_root
-            .join("backups")
-            .join(adapter_id)
-            .join(format!("{}-{file_name}.bak", now_ms()));
+        let seq = NEXT_BACKUP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let backup_dir = self.copet_root.join("backups").join(adapter_id);
+        let path = backup_dir.join(format!("{:016}-{seq:06}-{file_name}.bak", now_ms()));
         ensure_parent(&path)?;
         fs::copy(source_path, path)?;
+        prune_old_backups(&backup_dir, MAX_BACKUPS_PER_ADAPTER);
         Ok(())
     }
 
@@ -1223,6 +1225,31 @@ pub(crate) fn ensure_parent(path: &Path) -> Result<(), AdapterError> {
         fs::create_dir_all(parent)?;
     }
     Ok(())
+}
+
+fn prune_old_backups(backup_dir: &Path, keep: usize) {
+    let Ok(entries) = fs::read_dir(backup_dir) else {
+        return;
+    };
+    let mut backups: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext == "bak")
+        })
+        .collect();
+    if backups.len() <= keep {
+        return;
+    }
+    backups.sort();
+    let remove_count = backups.len().saturating_sub(keep);
+    for stale in backups.into_iter().take(remove_count) {
+        let _ = fs::remove_file(stale);
+    }
 }
 
 fn shell_quote(value: &str) -> String {

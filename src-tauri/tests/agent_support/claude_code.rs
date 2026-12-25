@@ -38,9 +38,14 @@ fn claude_install_merges_async_v2_hooks_and_uninstall_preserves_user_hooks() {
         installed["hooks"]["Notification"][0]["matcher"],
         "permission_prompt|elicitation_dialog"
     );
-    assert!(installed["hooks"]["Interrupt"][0]["hooks"][0]
-        .get("async")
-        .is_none());
+    for sync_event in ["Stop", "StopFailure", "Interrupt"] {
+        assert!(
+            installed["hooks"][sync_event][0]["hooks"][0]
+                .get("async")
+                .is_none(),
+            "{sync_event} must run synchronously so one-shot CLI runs deliver before exit"
+        );
+    }
     assert!(installed["hooks"]["PostToolBatch"].is_array());
     assert!(installed["hooks"]["PostToolUseFailure"].is_array());
     assert!(installed["hooks"]["StopFailure"].is_array());

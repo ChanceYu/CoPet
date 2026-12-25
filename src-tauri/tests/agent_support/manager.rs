@@ -543,3 +543,26 @@ fn shim_gracefully_falls_back_when_copet_binary_is_missing() {
         assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
     }
 }
+
+#[test]
+fn adapter_backups_rotate_and_cap_file_count_per_adapter() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join(".copet");
+    let home = temp.path().join("home");
+    let manager = manager_with_fake_agent_names(&root, &home, &["cursor"]);
+
+    manager.install("cursor").unwrap();
+    for _ in 0..8 {
+        manager.repair("cursor").unwrap();
+    }
+
+    let backup_files = fs::read_dir(root.join("backups/cursor"))
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.path().is_file())
+        .count();
+    assert!(
+        backup_files <= 5,
+        "expected backup rotation to cap files at <= 5, got {backup_files}"
+    );
+}

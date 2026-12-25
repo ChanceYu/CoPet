@@ -35,19 +35,26 @@ fn codex_install_writes_async_v2_hooks_json_and_enables_hooks_feature() {
             hooks["hooks"].get("Notification").is_none(),
             "Codex does not recognize Notification"
         );
-        for (event, expected_timeout) in [
-            ("UserPromptSubmit", 5_u64),
-            ("PreModelRequest", 5),
-            ("PostModelRequest", 5),
-            ("PreToolUse", 5),
-            ("PermissionRequest", 5),
-            ("PostToolUse", 5),
-            ("Stop", 5),
-            ("Interrupt", 3),
+        for (event, expected_timeout, expected_async) in [
+            ("UserPromptSubmit", 5_u64, true),
+            ("PreModelRequest", 5, true),
+            ("PostModelRequest", 5, true),
+            ("PreToolUse", 5, true),
+            ("PermissionRequest", 5, true),
+            ("PostToolUse", 5, true),
+            ("Stop", 5, false),
+            ("Interrupt", 3, false),
         ] {
             let handler = &hooks["hooks"][event][0]["hooks"][0];
             assert_eq!(handler["type"], "command");
-            assert_eq!(handler["async"], true);
+            if expected_async {
+                assert_eq!(handler["async"], true);
+            } else {
+                assert!(
+                    handler.get("async").is_none(),
+                    "{event} must run synchronously so `codex exec` awaits delivery before exit"
+                );
+            }
             assert_eq!(handler["timeout"], expected_timeout);
             assert!(handler.get("statusMessage").is_none());
             assert!(handler["command"]
@@ -471,11 +478,11 @@ fn codex_trusted_hash_matches_golden_for_pinned_fixture() {
             ),
             (
                 "stop",
-                "sha256:ba09d41441d8270463b2d211b6ea49bd2e19fcc5ba8878413f9e4c45f2f5f88f",
+                "sha256:a24095a36a570d7c3e600e9dfa3d2eb99f6a38162664bcb0c71b1d7b3ba014aa",
             ),
             (
                 "interrupt",
-                "sha256:f3cb31eee30650df35f13cbb0dd3e9749865ed5c2fd2c81131455e4a364b8e09",
+                "sha256:78e8a2adb1f6286c4a9faafcd3df7b1a57281c7dbd5a1e187f7120944d5a39cf",
             ),
         ];
 
