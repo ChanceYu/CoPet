@@ -9,7 +9,7 @@
 .antigravitycli/
 .codegraph
 skills-lock.json
-docs/superpowers/
+docs/specs/
 node_modules/
 dist/
 test-results/
