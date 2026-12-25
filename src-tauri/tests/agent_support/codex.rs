@@ -515,3 +515,36 @@ fn codex_trusted_hash_matches_golden_for_pinned_fixture() {
         let _ = std::fs::remove_dir_all(&base);
     });
 }
+
+#[test]
+fn codex_syncs_t3_code_secondary_shadow_homes_on_startup_and_uninstall() {
+    with_cleared_codex_home(|| {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let root = temp.path().join(".copet");
+        let manager = manager_with_fake_agents(&root, &home);
+
+        manager.install("codex").unwrap();
+
+        let shadow_home = home.join(".t3/userdata/providers/codex/work-account/shadow");
+        fs::create_dir_all(&shadow_home).unwrap();
+
+        let drifted = manager.inspect("codex").unwrap();
+        assert!(drifted.installed);
+        assert!(!drifted.healthy);
+        assert!(drifted.message.contains("T3 Code Codex"));
+
+        manager.sync_installed_agents_on_startup();
+        let healed = manager.inspect("codex").unwrap();
+        assert!(healed.installed);
+        assert!(healed.healthy);
+        assert!(shadow_home.join("hooks.json").exists());
+        let shadow_toml = fs::read_to_string(shadow_home.join("config.toml")).unwrap();
+        assert!(shadow_toml.contains("hooks = true"));
+        assert!(shadow_toml.contains("trusted_hash = \"sha256:"));
+
+        manager.uninstall("codex").unwrap();
+        let shadow_hooks = read_json(shadow_home.join("hooks.json"));
+        assert!(!shadow_hooks.to_string().contains("copet-hook"));
+    });
+}

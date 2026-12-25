@@ -197,6 +197,7 @@ fn grok_build_events_and_cross_compat_deduplication_prevent_duplicate_claude_or_
     let grok_env = HookEnvContext {
         grok_hook_event: Some("pre_tool_use".to_string()),
         grok_session_id: Some("grok-sess-42".to_string()),
+        ..HookEnvContext::default()
     };
 
     // Native Grok Build PreToolUse outputs allow decision and extracts camelCase tool fields.
@@ -263,6 +264,78 @@ fn grok_build_events_and_cross_compat_deduplication_prevent_duplicate_claude_or_
     );
     assert_eq!(cursor_prompt_under_grok.stdout, r#"{"continue":true}"#);
     assert!(cursor_prompt_under_grok.event.is_none());
+}
+
+#[test]
+fn t3_code_cursor_sdk_bridge_attributes_events_to_grok_without_duplicate_cursor_events() {
+    // 1. Inside T3 Code's `@cursor/sdk` worker ("Grok Build"):
+    //    both `T3CODE_*` and `CURSOR_VERSION` are set in the hook process env.
+    let t3_grok_sdk_env = HookEnvContext {
+        grok_hook_event: None,
+        grok_session_id: None,
+        is_t3code_host: true,
+        is_cursor_hook_env: true,
+    };
+
+    let t3_prompt = evaluate_hook(
+        "grok-t3",
+        "beforeSubmitPrompt",
+        br#"{"conversation_id":"t3-conv-1","prompt":"explain architecture"}"#,
+        &t3_grok_sdk_env,
+    );
+    assert_eq!(t3_prompt.stdout, r#"{"continue":true}"#);
+    let t3_prompt_event = t3_prompt.event.unwrap();
+    assert_eq!(t3_prompt_event.agent, "grok");
+    assert_eq!(t3_prompt_event.kind, "user.prompt");
+    assert_eq!(t3_prompt_event.session_id.as_deref(), Some("t3-conv-1"));
+
+    let t3_tool = evaluate_hook(
+        "grok-t3",
+        "preToolUse",
+        br#"{"conversation_id":"t3-conv-1","tool_name":"Read","tool_input":{"file_path":"/repo/Cargo.toml"}}"#,
+        &t3_grok_sdk_env,
+    );
+    assert_eq!(t3_tool.stdout, "{}");
+    let t3_tool_event = t3_tool.event.unwrap();
+    assert_eq!(t3_tool_event.agent, "grok");
+    assert_eq!(t3_tool_event.kind, "tool.before");
+    assert_eq!(t3_tool_event.tool.as_deref(), Some("Read"));
+
+    // Standalone `cursor` hook coexisting in ~/.cursor/hooks.json must skip under T3 Code SDK
+    // so only a single Grok Build event is emitted.
+    let cursor_under_t3 = evaluate_hook(
+        "cursor",
+        "preToolUse",
+        br#"{"conversation_id":"t3-conv-1","tool_name":"Read","tool_input":{"file_path":"/repo/Cargo.toml"}}"#,
+        &t3_grok_sdk_env,
+    );
+    assert!(cursor_under_t3.event.is_none());
+
+    // 2. Inside standalone Cursor IDE (`CURSOR_VERSION` set, NO `T3CODE_*` env):
+    //    `cursor` emits `agent: "cursor"`, while `grok-t3` skips silently!
+    let standalone_cursor_env = HookEnvContext {
+        grok_hook_event: None,
+        grok_session_id: None,
+        is_t3code_host: false,
+        is_cursor_hook_env: true,
+    };
+
+    let standalone_cursor = evaluate_hook(
+        "cursor",
+        "preToolUse",
+        br#"{"conversation_id":"cur-1","tool_name":"Shell","tool_input":{"command":"pnpm build"}}"#,
+        &standalone_cursor_env,
+    );
+    assert_eq!(standalone_cursor.event.unwrap().agent, "cursor");
+
+    let grok_t3_under_cursor = evaluate_hook(
+        "grok-t3",
+        "beforeSubmitPrompt",
+        br#"{"conversation_id":"cur-1","prompt":"hi"}"#,
+        &standalone_cursor_env,
+    );
+    assert_eq!(grok_t3_under_cursor.stdout, r#"{"continue":true}"#);
+    assert!(grok_t3_under_cursor.event.is_none());
 }
 
 #[test]

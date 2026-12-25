@@ -11,8 +11,8 @@ use toml_edit::{value, DocumentMut, Item, Table};
 
 use super::super::{
     handler_is_copet_owned, inspect_json_hooks_status, install_json_hooks,
-    read_json_object_optional, remove_json_hooks, write_atomic, AdapterError, AdapterStatus,
-    AgentManager, CliAdapter, HookEventSpec,
+    read_json_object_optional, remove_json_hooks, t3_userdata_dir, write_atomic, AdapterError,
+    AdapterStatus, AgentManager, CliAdapter, HookEventSpec,
 };
 
 pub(super) static ADAPTER: CodexCliAdapter = CodexCliAdapter;
@@ -104,45 +104,60 @@ impl CliAdapter for CodexCliAdapter {
         manager: &AgentManager,
         config_path: &Path,
     ) -> Result<AdapterStatus, AdapterError> {
-        let base_status = inspect_json_hooks_status(
-            manager,
-            config_path,
-            self.id(),
-            self.display_name(),
-            EVENTS,
-        )?;
-        if !matches!(base_status, AdapterStatus::Healthy) {
-            return Ok(base_status);
+        let primary_dir = codex_home(manager.home());
+        let primary_status = inspect_codex_dir(manager, &primary_dir, config_path)?;
+        if !matches!(primary_status, AdapterStatus::Healthy) {
+            return Ok(primary_status);
         }
 
-        inspect_codex_config_toml_status(manager.home(), config_path)
+        for shadow_dir in t3_codex_shadow_homes(manager.home()) {
+            let shadow_hooks = shadow_dir.join("hooks.json");
+            match inspect_codex_dir(manager, &shadow_dir, &shadow_hooks)? {
+                AdapterStatus::Healthy => {}
+                AdapterStatus::Unhealthy {
+                    user_disabled: true,
+                    reason,
+                } => {
+                    return Ok(AdapterStatus::Unhealthy {
+                        reason,
+                        user_disabled: true,
+                    });
+                }
+                AdapterStatus::NotInstalled
+                | AdapterStatus::Unhealthy {
+                    user_disabled: false,
+                    ..
+                } => {
+                    return Ok(AdapterStatus::Unhealthy {
+                        reason: "T3 Code Codex instance hook configuration is missing or outdated"
+                            .to_string(),
+                        user_disabled: false,
+                    });
+                }
+            }
+        }
+
+        Ok(AdapterStatus::Healthy)
     }
 
     fn install(&self, manager: &AgentManager) -> Result<(), AdapterError> {
-        let hooks_path = self.config_path(manager.home());
-        let previous_keys = collect_copet_state_keys_from_file(&hooks_path);
-        install_json_hooks(manager, self.id(), &hooks_path, EVENTS)?;
+        let primary_dir = codex_home(manager.home());
+        install_codex_dir(manager, self.id(), &primary_dir)?;
 
-        let config_path = codex_config_path(manager.home());
-        manager.backup_file(self.id(), &config_path)?;
-        update_codex_config_toml(manager.home(), |document, toml_path| {
-            remove_specific_trusted_hashes(document, &previous_keys);
-            set_features_hooks_true(document, toml_path)?;
-            apply_trusted_hashes(document, &hooks_path, toml_path)
-        })
+        for shadow_dir in t3_codex_shadow_homes(manager.home()) {
+            install_codex_dir(manager, self.id(), &shadow_dir)?;
+        }
+        Ok(())
     }
 
     fn uninstall(&self, manager: &AgentManager) -> Result<(), AdapterError> {
-        let hooks_path = self.config_path(manager.home());
-        let previous_keys = collect_copet_state_keys_from_file(&hooks_path);
-        remove_json_hooks(manager, self.id(), &hooks_path)?;
+        let primary_dir = codex_home(manager.home());
+        uninstall_codex_dir(manager, self.id(), &primary_dir)?;
 
-        let config_path = codex_config_path(manager.home());
-        manager.backup_file(self.id(), &config_path)?;
-        update_codex_config_toml(manager.home(), |document, _toml_path| {
-            remove_specific_trusted_hashes(document, &previous_keys);
-            Ok(())
-        })
+        for shadow_dir in t3_codex_shadow_homes(manager.home()) {
+            uninstall_codex_dir(manager, self.id(), &shadow_dir)?;
+        }
+        Ok(())
     }
 
     fn executable_names(&self) -> &'static [&'static str] {
@@ -179,16 +194,75 @@ fn codex_home(home: &Path) -> PathBuf {
         .unwrap_or_else(|| home.join(".codex"))
 }
 
-fn codex_config_path(home: &Path) -> PathBuf {
-    codex_home(home).join("config.toml")
+fn t3_codex_shadow_homes(home: &Path) -> Vec<PathBuf> {
+    let providers_dir = t3_userdata_dir(home).join("providers").join("codex");
+    let mut dirs: Vec<PathBuf> = fs::read_dir(&providers_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path().join("shadow"))
+        .filter(|shadow| shadow.is_dir())
+        .collect();
+    dirs.sort();
+    dirs
 }
 
-fn update_codex_config_toml<F>(home: &Path, update: F) -> Result<(), AdapterError>
+fn inspect_codex_dir(
+    manager: &AgentManager,
+    codex_dir: &Path,
+    hooks_path: &Path,
+) -> Result<AdapterStatus, AdapterError> {
+    let base_status = inspect_json_hooks_status(manager, hooks_path, "codex", "Codex", EVENTS)?;
+    if !matches!(base_status, AdapterStatus::Healthy) {
+        return Ok(base_status);
+    }
+    inspect_codex_config_toml_status_at(&codex_dir.join("config.toml"), hooks_path)
+}
+
+fn install_codex_dir(
+    manager: &AgentManager,
+    adapter_id: &str,
+    codex_dir: &Path,
+) -> Result<(), AdapterError> {
+    let hooks_path = codex_dir.join("hooks.json");
+    let previous_keys = collect_copet_state_keys_from_file(&hooks_path);
+    install_json_hooks(manager, adapter_id, &hooks_path, EVENTS)?;
+
+    let config_path = codex_dir.join("config.toml");
+    manager.backup_file(adapter_id, &config_path)?;
+    update_codex_config_toml_at(&config_path, |document, toml_path| {
+        remove_specific_trusted_hashes(document, &previous_keys);
+        set_features_hooks_true(document, toml_path)?;
+        apply_trusted_hashes(document, &hooks_path, toml_path)
+    })
+}
+
+fn uninstall_codex_dir(
+    manager: &AgentManager,
+    adapter_id: &str,
+    codex_dir: &Path,
+) -> Result<(), AdapterError> {
+    let hooks_path = codex_dir.join("hooks.json");
+    let previous_keys = collect_copet_state_keys_from_file(&hooks_path);
+    remove_json_hooks(manager, adapter_id, &hooks_path)?;
+
+    let config_path = codex_dir.join("config.toml");
+    if !config_path.exists() {
+        return Ok(());
+    }
+    manager.backup_file(adapter_id, &config_path)?;
+    update_codex_config_toml_at(&config_path, |document, _toml_path| {
+        remove_specific_trusted_hashes(document, &previous_keys);
+        Ok(())
+    })
+}
+
+fn update_codex_config_toml_at<F>(path: &Path, update: F) -> Result<(), AdapterError>
 where
     F: FnOnce(&mut DocumentMut, &Path) -> Result<(), AdapterError>,
 {
-    let path = codex_config_path(home);
-    let content = match fs::read_to_string(&path) {
+    let content = match fs::read_to_string(path) {
         Ok(content) => content,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(error) => return Err(error.into()),
@@ -198,12 +272,12 @@ where
     } else {
         content
             .parse::<DocumentMut>()
-            .map_err(|_| AdapterError::InvalidToml(path.clone()))?
+            .map_err(|_| AdapterError::InvalidToml(path.to_path_buf()))?
     };
-    update(&mut document, &path)?;
+    update(&mut document, path)?;
     let next = document.to_string();
     if next != content {
-        write_atomic(&path, next.as_bytes())?;
+        write_atomic(path, next.as_bytes())?;
     }
     Ok(())
 }
@@ -471,12 +545,11 @@ fn apply_trusted_hashes(
     Ok(())
 }
 
-fn inspect_codex_config_toml_status(
-    home: &Path,
+fn inspect_codex_config_toml_status_at(
+    config_path: &Path,
     hooks_file_abs_path: &Path,
 ) -> Result<AdapterStatus, AdapterError> {
-    let config_path = codex_config_path(home);
-    let content = match fs::read_to_string(&config_path) {
+    let content = match fs::read_to_string(config_path) {
         Ok(content) => content,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(AdapterStatus::Unhealthy {

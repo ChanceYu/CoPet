@@ -10,6 +10,7 @@ use std::{
 };
 
 pub(crate) const COPET_MARKER: &str = "copet-managed-hook";
+pub(crate) const GROK_T3_BRIDGE_ADAPTER_ID: &str = "grok-t3";
 pub(crate) const HELPER_NAME: &str = "copet-hook.sh";
 pub(crate) const HELPER_CMD_NAME: &str = "copet-hook.cmd";
 pub(crate) const HELPER_PS1_NAME: &str = "copet-hook.ps1";
@@ -367,6 +368,14 @@ impl AgentManager {
         self.helper_path().is_file()
             && self.helper_cmd_path().is_file()
             && self.helper_ps1_path().is_file()
+    }
+
+    pub(crate) fn t3_code_present(&self) -> bool {
+        t3_userdata_dir(&self.home).is_dir()
+            || self.executable_exists("t3")
+            || t3_desktop_bundle_candidates(&self.home, &self.app_search_roots)
+                .iter()
+                .any(|candidate| desktop_candidate_exists(candidate))
     }
 
     fn adapter_available(&self, adapter: &dyn CliAdapter) -> bool {
@@ -1107,7 +1116,7 @@ if [ "$agent" = "grok" ]; then
       ;;
   esac
 fi
-if [ "$agent" = "cursor" ]; then
+if [ "$agent" = "cursor" ] || [ "$agent" = "grok-t3" ]; then
   case "$event" in
     beforeSubmitPrompt|user.prompt)
       printf '{{"continue":true}}\n'
@@ -1155,6 +1164,12 @@ if /I \"%AGENT%\"==\"cursor\" (\r\n\
     exit /b 0\r\n\
   )\r\n\
 )\r\n\
+if /I \"%AGENT%\"==\"grok-t3\" (\r\n\
+  if /I \"%EVENT%\"==\"beforeSubmitPrompt\" (\r\n\
+    echo {{\"continue\":true}}\r\n\
+    exit /b 0\r\n\
+  )\r\n\
+)\r\n\
 echo {{}}\r\n\
 exit /b 0\r\n"
     )
@@ -1181,7 +1196,7 @@ if ($Agent -eq "grok" -and $Event -eq "PreToolUse") {{
   [Console]::Out.WriteLine('{{"decision":"allow"}}')
   exit 0
 }}
-if ($Agent -eq "cursor" -and $Event -eq "beforeSubmitPrompt") {{
+if (($Agent -eq "cursor" -or $Agent -eq "grok-t3") -and $Event -eq "beforeSubmitPrompt") {{
   [Console]::Out.WriteLine('{{"continue":true}}')
   exit 0
 }}
@@ -1292,15 +1307,39 @@ fn executable_search_paths_with_defaults(home: &Path, mut paths: Vec<PathBuf>) -
     paths
 }
 
+pub(crate) fn t3_userdata_dir(home: &Path) -> PathBuf {
+    home.join(".t3").join("userdata")
+}
+
+pub(crate) fn t3_desktop_bundle_candidates(home: &Path, app_roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut candidates = vec![t3_userdata_dir(home).join("settings.json")];
+    for root in app_roots {
+        candidates.push(root.join("T3 Code.app"));
+        candidates.push(root.join("T3 Code (Beta).app"));
+        candidates.push(root.join("Programs").join("T3 Code").join("T3 Code.exe"));
+        candidates.push(
+            root.join("Programs")
+                .join("T3 Code (Beta)")
+                .join("T3 Code (Beta).exe"),
+        );
+        candidates.push(root.join("Programs").join("t3-code").join("T3 Code.exe"));
+        candidates.push(root.join("T3 Code").join("t3-code"));
+    }
+    candidates
+}
+
 fn common_executable_search_paths(home: &Path) -> Vec<PathBuf> {
     vec![
         home.join(".local/bin"),
         home.join(".grok/bin"),
+        home.join(".t3/bin"),
+        home.join(".cursor/bin"),
         home.join(".cargo/bin"),
         home.join(".opencode/bin"),
         home.join(".npm/bin"),
         home.join(".npm-global/bin"),
         home.join(".pnpm-global/bin"),
+        home.join("Library/pnpm/bin"),
         home.join("Library/pnpm"),
         home.join(".bun/bin"),
         home.join(".yarn/bin"),

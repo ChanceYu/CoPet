@@ -409,3 +409,58 @@ fn antigravity_install_requires_antigravity_executable_or_desktop_bundle() {
         "Antigravity is not installed or not available on PATH"
     );
 }
+
+#[test]
+fn antigravity_syncs_t3_code_isolated_acp_profiles_on_install_startup_repair_and_uninstall() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let root = temp.path().join(".copet");
+    let manager = manager_with_fake_agents(&root, &home);
+
+    // 1. Install before T3 Code exists: only ~/.gemini/config/hooks.json is written.
+    manager.install("antigravity").unwrap();
+    assert!(home.join(".gemini/config/hooks.json").exists());
+    assert!(!home.join(".t3/userdata").exists());
+
+    // 2. Simulate T3 Code creating ~/.t3/userdata and a custom Antigravity profile directory.
+    let default_t3_hooks = home.join(
+        ".t3/userdata/providers/antigravity/ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32/config/hooks.json",
+    );
+    let custom_t3_profile = home.join(".t3/userdata/providers/antigravity/custom-instance-sha256");
+    let custom_t3_hooks = custom_t3_profile.join("config/hooks.json");
+    fs::create_dir_all(&custom_t3_profile).unwrap();
+
+    // Inspect reports unhealthy because the T3 Code isolated profiles lack CoPet hooks.
+    let drifted = manager.inspect("antigravity").unwrap();
+    assert!(drifted.installed);
+    assert!(!drifted.healthy);
+    assert!(drifted.message.contains("T3 Code Antigravity"));
+
+    // Startup sync automatically repairs and writes hooks into both T3 Code profiles.
+    manager.sync_installed_agents_on_startup();
+    let healed = manager.inspect("antigravity").unwrap();
+    assert!(healed.installed);
+    assert!(healed.healthy);
+    assert!(default_t3_hooks.exists());
+    assert!(custom_t3_hooks.exists());
+    assert_eq!(
+        read_json(&default_t3_hooks)["copet-antigravity"]["enabled"],
+        true
+    );
+    assert_eq!(
+        read_json(&custom_t3_hooks)["copet-antigravity"]["enabled"],
+        true
+    );
+
+    // Uninstall cleans up primary ~/.gemini/config/hooks.json and all T3 Code profile hooks.
+    manager.uninstall("antigravity").unwrap();
+    assert!(read_json(home.join(".gemini/config/hooks.json"))
+        .get("copet-antigravity")
+        .is_none());
+    assert!(read_json(&default_t3_hooks)
+        .get("copet-antigravity")
+        .is_none());
+    assert!(read_json(&custom_t3_hooks)
+        .get("copet-antigravity")
+        .is_none());
+}

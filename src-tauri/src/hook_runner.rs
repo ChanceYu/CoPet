@@ -18,10 +18,36 @@ const LOOPBACK_TIMEOUT: Duration = Duration::from_millis(200);
 pub struct HookEnvContext {
     pub grok_hook_event: Option<String>,
     pub grok_session_id: Option<String>,
+    pub is_t3code_host: bool,
+    pub is_cursor_hook_env: bool,
 }
 
 impl HookEnvContext {
     pub fn from_env() -> Self {
+        let mut is_t3code_host = false;
+        let mut is_cursor_hook_env = false;
+
+        for (key, value) in env::vars_os() {
+            if value.is_empty() {
+                continue;
+            }
+            let Some(key_str) = key.to_str() else {
+                continue;
+            };
+            if key_str.starts_with("T3CODE_")
+                || key_str.starts_with("T3_ACP_")
+                || (key_str == "__CFBundleIdentifier"
+                    && value
+                        .to_str()
+                        .is_some_and(|bundle| bundle.starts_with("com.t3tools.t3code")))
+            {
+                is_t3code_host = true;
+            }
+            if matches!(key_str, "CURSOR_VERSION" | "CURSOR_PROJECT_DIR") {
+                is_cursor_hook_env = true;
+            }
+        }
+
         Self {
             grok_hook_event: env::var("GROK_HOOK_EVENT")
                 .ok()
@@ -29,11 +55,17 @@ impl HookEnvContext {
             grok_session_id: env::var("GROK_SESSION_ID")
                 .ok()
                 .filter(|value| !value.is_empty()),
+            is_t3code_host,
+            is_cursor_hook_env,
         }
     }
 
     fn is_grok_host(&self) -> bool {
         self.grok_hook_event.is_some() || self.grok_session_id.is_some()
+    }
+
+    fn is_t3code_cursor_sdk_host(&self) -> bool {
+        self.is_t3code_host && self.is_cursor_hook_env
     }
 }
 
@@ -56,7 +88,7 @@ pub fn default_stdout_for(agent: &str, cli_event: &str) -> &'static str {
         "grok" if matches!(cli_event, "PreToolUse" | "pre_tool_use" | "tool.before") => {
             r#"{"decision":"allow"}"#
         }
-        "cursor" if matches!(cli_event, "beforeSubmitPrompt" | "user.prompt") => {
+        "cursor" | "grok-t3" if matches!(cli_event, "beforeSubmitPrompt" | "user.prompt") => {
             r#"{"continue":true}"#
         }
         _ => "{}",
@@ -152,7 +184,8 @@ pub fn evaluate_hook(
         "codex" => evaluate_codex(cli_event, &parsed),
         "claude-code" => evaluate_claude_code(cli_event, &parsed),
         "grok" => evaluate_grok(cli_event, &parsed, env_ctx),
-        "cursor" => evaluate_cursor(cli_event, &parsed),
+        "cursor" => evaluate_cursor_like("cursor", cli_event, &parsed),
+        "grok-t3" => evaluate_cursor_like("grok", cli_event, &parsed),
         "copilot" => evaluate_copilot(cli_event, &parsed),
         _ => evaluate_generic(agent, cli_event, &parsed),
     };
@@ -166,7 +199,12 @@ fn should_skip_compat_invocation(agent: &str, root: &Value, env_ctx: &HookEnvCon
         "claude-code" => {
             root.get("cursor_version").is_some() || env_ctx.is_grok_host() || is_grok_payload
         }
-        "cursor" => env_ctx.is_grok_host() || is_grok_payload,
+        "cursor" => {
+            env_ctx.is_grok_host() || is_grok_payload || env_ctx.is_t3code_cursor_sdk_host()
+        }
+        "grok-t3" => {
+            env_ctx.is_grok_host() || is_grok_payload || !env_ctx.is_t3code_cursor_sdk_host()
+        }
         _ => false,
     }
 }
@@ -542,7 +580,7 @@ fn evaluate_grok(cli_event: &str, root: &Value, env_ctx: &HookEnvContext) -> Opt
     }
 }
 
-fn evaluate_cursor(cli_event: &str, root: &Value) -> Option<RuntimeEvent> {
+fn evaluate_cursor_like(target_agent: &str, cli_event: &str, root: &Value) -> Option<RuntimeEvent> {
     let session_id = str_field(
         root,
         &[
@@ -558,7 +596,7 @@ fn evaluate_cursor(cli_event: &str, root: &Value) -> Option<RuntimeEvent> {
             let tool_input =
                 str_field(root, &["prompt", "subject"]).map(|prompt| json!({ "subject": prompt }));
             Some(build_event(
-                "cursor",
+                target_agent,
                 "user.prompt",
                 None,
                 tool_input,
@@ -570,7 +608,7 @@ fn evaluate_cursor(cli_event: &str, root: &Value) -> Option<RuntimeEvent> {
             let args = root.get("tool_input").or_else(|| root.get("toolInput"));
             let tool_input = extract_tool_input(tool.as_deref(), args, None);
             Some(build_event(
-                "cursor",
+                target_agent,
                 "tool.before",
                 tool,
                 tool_input,
@@ -582,7 +620,7 @@ fn evaluate_cursor(cli_event: &str, root: &Value) -> Option<RuntimeEvent> {
             let args = root.get("tool_input").or_else(|| root.get("toolInput"));
             let tool_input = extract_tool_input(tool.as_deref(), args, None);
             Some(build_event(
-                "cursor",
+                target_agent,
                 "tool.after",
                 tool,
                 tool_input,
@@ -596,7 +634,7 @@ fn evaluate_cursor(cli_event: &str, root: &Value) -> Option<RuntimeEvent> {
                 .or_else(|| str_field(root, &["failure_type"]).map(str::to_string));
             let tool_input = extract_tool_input(tool.as_deref(), args, error.as_deref());
             Some(build_event(
-                "cursor",
+                target_agent,
                 "tool.failure",
                 tool,
                 tool_input,
@@ -604,7 +642,7 @@ fn evaluate_cursor(cli_event: &str, root: &Value) -> Option<RuntimeEvent> {
             ))
         }
         "stop" | "sessionEnd" | "session.stop" => Some(build_event(
-            "cursor",
+            target_agent,
             "session.stop",
             None,
             None,

@@ -294,3 +294,80 @@ fn grok_end_to_end_shim_posts_runtime_events_and_outputs_allow() {
         assert!(request.contains(r#""sessionId":"grok-sess-42""#));
     });
 }
+
+#[test]
+fn grok_bridges_cursor_hooks_for_t3_code_and_coexists_cleanly_with_standalone_cursor() {
+    with_cleared_grok_home(|| {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let root = temp.path().join(".copet");
+        let manager = manager_with_fake_agents(&root, &home);
+
+        // 1. Install grok before T3 Code exists -> only ~/.grok/hooks/copet.json is written.
+        manager.install("grok").unwrap();
+        assert!(home.join(".grok/hooks/copet.json").exists());
+        assert!(!home.join(".cursor/hooks.json").exists());
+
+        // 2. Simulate T3 Code installation creating ~/.t3/userdata.
+        fs::create_dir_all(home.join(".t3/userdata")).unwrap();
+
+        let drifted = manager.inspect("grok").unwrap();
+        assert!(drifted.installed);
+        assert!(!drifted.healthy);
+        assert!(drifted.message.contains("T3 Code Grok Build"));
+
+        // Startup sync automatically installs the `grok-t3` bridge in ~/.cursor/hooks.json
+        // while keeping standalone `cursor` reported as NotInstalled!
+        manager.sync_installed_agents_on_startup();
+        let healed_grok = manager.inspect("grok").unwrap();
+        assert!(healed_grok.installed);
+        assert!(healed_grok.healthy);
+
+        let standalone_cursor = manager.inspect("cursor").unwrap();
+        assert!(
+            !standalone_cursor.installed,
+            "grok-t3 bridge must not mark standalone Cursor adapter as installed"
+        );
+
+        // 3. Install standalone Cursor too; both `cursor` and `grok-t3` entries coexist.
+        manager.install("cursor").unwrap();
+        assert!(manager.inspect("cursor").unwrap().healthy);
+        assert!(manager.inspect("grok").unwrap().healthy);
+
+        // Uninstalling Cursor leaves Grok Build's T3 bridge intact and healthy.
+        manager.uninstall("cursor").unwrap();
+        assert!(!manager.inspect("cursor").unwrap().installed);
+        assert!(manager.inspect("grok").unwrap().healthy);
+
+        // Reinstall Cursor, then uninstall Grok Build -> Cursor stays intact and healthy.
+        manager.install("cursor").unwrap();
+        manager.uninstall("grok").unwrap();
+        assert!(!manager.inspect("grok").unwrap().installed);
+        assert!(manager.inspect("cursor").unwrap().healthy);
+        let cursor_hooks = fs::read_to_string(home.join(".cursor/hooks.json")).unwrap();
+        assert!(!cursor_hooks.contains("grok-t3"));
+        assert!(cursor_hooks.contains(" cursor "));
+    });
+}
+
+#[test]
+fn grok_detects_t3_code_desktop_bundle_even_without_standalone_grok_cli() {
+    with_cleared_grok_home(|| {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let root = temp.path().join(".copet");
+        let apps = temp.path().join("Applications");
+        fs::create_dir_all(apps.join("T3 Code (Beta).app")).unwrap();
+        let manager =
+            AgentManager::new_with_exact_executable_search_paths(&root, &home, Vec::new())
+                .with_app_search_roots(vec![apps])
+                .with_hook_binary(copet_test_binary());
+
+        let result = manager.install("grok").unwrap();
+
+        assert!(result.adapter.installed);
+        assert!(result.adapter.healthy);
+        assert!(home.join(".grok/hooks/copet.json").exists());
+        assert!(home.join(".cursor/hooks.json").exists());
+    });
+}

@@ -80,9 +80,13 @@ pub fn classify_tool(tool_name: &str) -> ToolCategory {
     let lowered = tool_name.trim().to_ascii_lowercase();
     match lowered.as_str() {
         "read" | "read_file" | "view" | "view_file" | "view_image" | "read_resource"
-        | "notebookread" | "notebook_read" => ToolCategory::Read,
+        | "fetchmcpresource" | "readlints" | "read_lints" | "notebookread" | "notebook_read" => {
+            ToolCategory::Read
+        }
         "edit"
         | "edit_file"
+        | "delete"
+        | "delete_file"
         | "search_replace"
         | "strreplace"
         | "str_replace"
@@ -104,13 +108,13 @@ pub fn classify_tool(tool_name: &str) -> ToolCategory {
         | "run_terminal_command"
         | "exec_command"
         | "awaitshell"
+        | "writeshellstdin"
         | "get_command_or_subagent_output"
         | "monitor" => ToolCategory::Shell,
         "grep" | "grep_search" | "ripgrep" | "search" | "codebase_search" => ToolCategory::Grep,
         "glob" | "glob_file_search" | "list" | "list_dir" | "listdir" | "ls" | "find"
-        | "find_by_name" | "list_resources" | "file_search" | "tool_search" | "toolsearch" => {
-            ToolCategory::Glob
-        }
+        | "find_by_name" | "list_resources" | "listmcpresources" | "file_search"
+        | "tool_search" | "toolsearch" => ToolCategory::Glob,
         "web_fetch" | "webfetch" | "fetch" | "websearch" | "web_search" | "search_web"
         | "read_url_content" => ToolCategory::WebFetch,
         "task"
