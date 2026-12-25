@@ -333,8 +333,8 @@ test("agent messages expand the pet window without shrinking the configured pet 
           updatedAtMs: 100,
         },
         {
-          agent: "gemini",
-          displayName: "Gemini",
+          agent: "grok",
+          displayName: "Grok Build",
           text: "Checking package data",
           updatedAtMs: 200,
         },
@@ -997,8 +997,8 @@ test("growing the size slider expands the pet window to max while rendering slid
           updatedAtMs: 100,
         },
         {
-          agent: "gemini",
-          displayName: "Gemini",
+          agent: "grok",
+          displayName: "Grok Build",
           text: "Checking package data",
           updatedAtMs: 200,
         },
@@ -1124,8 +1124,8 @@ test("shrinking the size slider renders the smaller pet before shrinking the win
           updatedAtMs: 100,
         },
         {
-          agent: "gemini",
-          displayName: "Gemini",
+          agent: "grok",
+          displayName: "Grok Build",
           text: "Checking package data",
           updatedAtMs: 200,
         },
@@ -1506,8 +1506,8 @@ test("pet window shows only the most recent message in latest mode", async ({ br
           updatedAtMs: 200,
         },
         {
-          agent: "gemini",
-          displayName: "Gemini",
+          agent: "grok",
+          displayName: "Grok Build",
           text: "Editing README",
           updatedAtMs: 150,
         },
@@ -1603,8 +1603,8 @@ test("pet window renders simultaneous hook activity for all supported agents", a
           updatedAtMs: 320,
         },
         {
-          agent: "gemini",
-          displayName: "Gemini",
+          agent: "grok",
+          displayName: "Grok Build",
           text: "Running tests",
           updatedAtMs: 340,
         },
@@ -1631,7 +1631,7 @@ test("pet window renders simultaneous hook activity for all supported agents", a
   await expect(panel.locator("img.pet-agent-icon")).toHaveCount(4);
   await expect(panel.locator('img[alt="Codex"]')).toBeVisible();
   await expect(panel.locator('img[alt="Claude Code"]')).toBeVisible();
-  await expect(panel.locator('img[alt="Gemini"]')).toBeVisible();
+  await expect(panel.locator('img[alt="Grok Build"]')).toBeVisible();
   await expect(panel.locator('img[alt="OpenCode"]')).toBeVisible();
   await expect(page.locator(".pet-sprite")).toHaveAttribute("data-pet-state", "running");
 });

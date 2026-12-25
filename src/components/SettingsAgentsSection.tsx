@@ -1,4 +1,4 @@
-import type { KeyboardEvent } from "react";
+import type { KeyboardEvent, MouseEvent } from "react";
 import { toast } from "sonner";
 
 import type { AdapterSummary } from "../lib/appTypes";
@@ -8,7 +8,10 @@ import { Switch } from "./ui/switch";
 
 import type { Translator } from "../lib/settingsTypes";
 
-type AdapterAction = "install_agent_adapter" | "uninstall_agent_adapter";
+type AdapterAction =
+  | "install_agent_adapter"
+  | "repair_agent_adapter"
+  | "uninstall_agent_adapter";
 
 interface SettingsAgentsSectionProps {
   adapters: AdapterSummary[];
@@ -34,6 +37,18 @@ export function SettingsAgentsSection({
       ? "install_agent_adapter"
       : "uninstall_agent_adapter";
     const result = await runAdapterAction(adapter, action);
+    if (result.errorMessage) {
+      toast.error(result.errorMessage);
+    }
+  };
+
+  const handleAdapterRepair = async (
+    event: MouseEvent<HTMLButtonElement>,
+    adapter: AdapterSummary,
+  ) => {
+    event.stopPropagation();
+    if (adapterBusyId === adapter.id) return;
+    const result = await runAdapterAction(adapter, "repair_agent_adapter");
     if (result.errorMessage) {
       toast.error(result.errorMessage);
     }
@@ -108,12 +123,18 @@ export function SettingsAgentsSection({
                 {(showUnhealthy || (installed && adapter.configPath)) && (
                   <div className="adapter-card-meta">
                     {showUnhealthy ? (
-                      <span
+                      <button
                         className="adapter-status-pill"
                         data-tone="warn"
+                        disabled={busy}
+                        onClick={(event) =>
+                          void handleAdapterRepair(event, adapter)
+                        }
+                        title={adapter.message}
+                        type="button"
                       >
                         {t("agentStatusUnhealthy")}
-                      </span>
+                      </button>
                     ) : null}
                     {installed && adapter.configPath ? (
                       <span
@@ -149,7 +170,15 @@ export function SettingsAgentsSection({
 }
 
 function formatAdapterConfigPath(configPath: string): string {
-  const match = /^\/Users\/[^/]+(?:\/(.*))?$/.exec(configPath);
-  if (!match) return configPath;
-  return match[1] ? `~/${match[1]}` : "~";
+  const unixMatch = /^\/(?:Users|home)\/[^/.][^/]*(?:\/(.*))?$/.exec(configPath);
+  if (unixMatch) {
+    return unixMatch[1] ? `~/${unixMatch[1]}` : "~";
+  }
+  const windowsMatch = /^[A-Za-z]:\\Users\\[^\\.][^\\]*(?:\\(.*))?$/.exec(
+    configPath,
+  );
+  if (windowsMatch) {
+    return windowsMatch[1] ? `~\\${windowsMatch[1]}` : "~";
+  }
+  return configPath;
 }

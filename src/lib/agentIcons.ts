@@ -3,7 +3,7 @@ import claudeCodeIconUrl from "../assets/agents/claude-code.svg";
 import copilotIconUrl from "../assets/agents/copilot.svg";
 import codexIconUrl from "../assets/agents/codex.svg";
 import cursorIconUrl from "../assets/agents/cursor.svg";
-import geminiIconUrl from "../assets/agents/gemini.svg";
+import grokIconUrl from "../assets/agents/grok.svg";
 import openCodeIconUrl from "../assets/agents/opencode.svg";
 import piIconUrl from "../assets/agents/pi.svg";
 
@@ -13,7 +13,7 @@ const agentIconUrls: Record<string, string> = {
   copilot: copilotIconUrl,
   codex: codexIconUrl,
   cursor: cursorIconUrl,
-  gemini: geminiIconUrl,
+  grok: grokIconUrl,
   opencode: openCodeIconUrl,
   pi: piIconUrl,
 };

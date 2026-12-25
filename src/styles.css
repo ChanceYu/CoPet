@@ -1816,12 +1816,24 @@ select {
   align-items: center;
   padding: 3px 9px;
   border-radius: 999px;
+  font-family: inherit;
   font-size: 11px;
   font-weight: 650;
+  line-height: 1.25;
   letter-spacing: 0.01em;
   color: hsl(28 80% 30%);
   background: hsl(38 95% 93%);
   border: 1px solid hsl(34 90% 70% / 0.6);
+  cursor: pointer;
+}
+
+.adapter-status-pill[data-tone="warn"]:hover:not(:disabled) {
+  background: hsl(38 95% 89%);
+}
+
+.adapter-status-pill[data-tone="warn"]:disabled {
+  opacity: 0.6;
+  cursor: default;
 }
 
 .adapter-config-path {

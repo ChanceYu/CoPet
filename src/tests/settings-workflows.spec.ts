@@ -99,7 +99,9 @@ test("agent integration switch stays off and shows a toast when install fails", 
   });
 });
 
-test("agent integration config path abbreviates mac home paths", async ({ browser }) => {
+test("agent integration config path abbreviates mac, linux, and windows home paths", async ({
+  browser,
+}) => {
   const harness = await createAppHarness(browser, {
     adapters: [
       {
@@ -109,17 +111,83 @@ test("agent integration config path abbreviates mac home paths", async ({ browse
         healthy: true,
         message: "CoPet hook installed",
       },
+      {
+        ...cursorAdapter,
+        configPath: "/home/alice/.cursor/hooks.json",
+        installed: true,
+        healthy: true,
+        message: "CoPet hook installed",
+      },
+      {
+        ...copilotAdapter,
+        configPath: "C:\\Users\\alice\\.copilot\\hooks\\copet.json",
+        installed: true,
+        healthy: true,
+        message: "CoPet hook installed",
+      },
     ],
   });
   const page = await harness.openPage("settings");
   await page.getByRole("tab", { name: "Agents" }).click();
 
-  const configPath = page.locator(".adapter-config-path");
-  await expect(configPath.locator("code")).toHaveText("~/.codex/hooks.json");
-  await expect(configPath).toHaveAttribute("title", "/Users/elu/.codex/hooks.json");
+  const configPaths = page.locator(".adapter-config-path code");
+  await expect(configPaths).toHaveText([
+    "~/.codex/hooks.json",
+    "~/.cursor/hooks.json",
+    "~\\.copilot\\hooks\\copet.json",
+  ]);
+  await expect(page.locator(".adapter-config-path").first()).toHaveAttribute(
+    "title",
+    "/Users/elu/.codex/hooks.json",
+  );
 });
 
-test("agent integrations render Cursor and Pi in adapter order", async ({
+test("clicking Needs attention repairs an unhealthy adapter without uninstalling it", async ({
+  browser,
+}) => {
+  const harness = await createAppHarness(browser, {
+    adapters: [
+      {
+        ...codexAdapter,
+        configPath: "/Users/elu/.codex/hooks.json",
+        installed: true,
+        healthy: false,
+        message: "Codex hook trust hash is outdated in config.toml",
+      },
+    ],
+  });
+  const page = await harness.openPage("settings");
+  await page.getByRole("tab", { name: "Agents" }).click();
+
+  const repairButton = page.getByRole("button", { name: "Needs attention" });
+  await expect(repairButton).toBeVisible();
+  await expect(repairButton).toHaveAttribute(
+    "title",
+    "Codex hook trust hash is outdated in config.toml",
+  );
+
+  await repairButton.click();
+
+  await expect(repairButton).toHaveCount(0);
+  await expect(page.getByRole("switch", { name: "Codex" })).toHaveAttribute(
+    "aria-checked",
+    "true",
+  );
+  const adapterCalls = harness.calls.filter(
+    (call) =>
+      call.command === "repair_agent_adapter" ||
+      call.command === "uninstall_agent_adapter" ||
+      call.command === "install_agent_adapter",
+  );
+  expect(adapterCalls).toEqual([
+    {
+      command: "repair_agent_adapter",
+      args: { adapterId: "codex" },
+    },
+  ]);
+});
+
+test("agent integrations render Grok Build, Cursor, and Pi in adapter order", async ({
   browser,
 }) => {
   const harness = await createAppHarness(browser, {
@@ -135,9 +203,17 @@ test("agent integrations render Cursor and Pi in adapter order", async ({
       codexAdapter,
       antigravityAdapter,
       {
+        id: "grok",
+        displayName: "Grok Build",
+        configPath: "/home/.grok/hooks/copet.json",
+        installed: false,
+        healthy: false,
+        message: "Configuration path not created yet",
+      },
+      {
         id: "opencode",
         displayName: "OpenCode",
-        configPath: "/home/.config/opencode/plugins/copet.js",
+        configPath: "/home/.config/opencode/plugins/copet/index.js",
         installed: false,
         healthy: false,
         message: "Configuration path not created yet",
@@ -145,14 +221,6 @@ test("agent integrations render Cursor and Pi in adapter order", async ({
       cursorAdapter,
       copilotAdapter,
       piAdapter,
-      {
-        id: "gemini",
-        displayName: "Gemini",
-        configPath: "/home/.gemini/settings.json",
-        installed: false,
-        healthy: false,
-        message: "Configuration path not created yet",
-      },
     ],
   });
   const page = await harness.openPage("settings");
@@ -162,12 +230,15 @@ test("agent integrations render Cursor and Pi in adapter order", async ({
     "Claude Code",
     "Codex",
     "Antigravity",
+    "Grok Build",
     "OpenCode",
     "Cursor",
     "Copilot CLI",
     "Pi",
-    "Gemini",
   ]);
+  await expect(
+    page.getByText("xAI’s Grok Build CLI and desktop coding agent."),
+  ).toBeVisible();
   await expect(page.getByText("Cursor's agent hooks.")).toBeVisible();
   await expect(page.getByText("GitHub Copilot's terminal agent.")).toBeVisible();
   await expect(page.getByText("Pi coding agent extension.")).toBeVisible();

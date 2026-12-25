@@ -6,7 +6,7 @@ export type AgentMetaKey =
   | "codex"
   | "copilot"
   | "cursor"
-  | "gemini"
+  | "grok"
   | "opencode"
   | "pi";
 
@@ -36,9 +36,9 @@ const AGENT_META: Record<AgentMetaKey, AgentMetaCopy> = {
     vendor: "Cursor",
     descriptionKey: "agentCursorDescription",
   },
-  gemini: {
-    vendor: "Google",
-    descriptionKey: "agentGeminiDescription",
+  grok: {
+    vendor: "xAI",
+    descriptionKey: "agentGrokDescription",
   },
   opencode: {
     vendor: "Open source",

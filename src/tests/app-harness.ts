@@ -268,6 +268,15 @@ export const antigravityAdapter: AdapterSummary = {
   message: "Configuration path not created yet",
 };
 
+export const grokAdapter: AdapterSummary = {
+  id: "grok",
+  displayName: "Grok Build",
+  configPath: "/home/.grok/hooks/copet.json",
+  installed: false,
+  healthy: false,
+  message: "Configuration path not created yet",
+};
+
 export const copilotAdapter: AdapterSummary = {
   id: "copilot",
   displayName: "Copilot CLI",
