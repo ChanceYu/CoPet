@@ -6,8 +6,8 @@ use std::{
 use serde_json::{json, Value};
 
 use super::super::{
-    agents_now_ms_for_marker, write_atomic, write_json_atomic, AdapterError, AgentManager,
-    CliAdapter,
+    agents_now_ms_for_marker, write_atomic, write_json_atomic, AdapterError, AdapterStatus,
+    AgentManager, CliAdapter,
 };
 
 pub(super) static ADAPTER: PiAdapter = PiAdapter;
@@ -30,21 +30,27 @@ impl CliAdapter for PiAdapter {
         extension_dir(home).join(EXTENSION_FILE)
     }
 
-    fn is_installed(
+    fn inspect_status(
         &self,
         _manager: &AgentManager,
         config_path: &Path,
-    ) -> Result<bool, AdapterError> {
+    ) -> Result<AdapterStatus, AdapterError> {
         let Some(dir) = config_path.parent() else {
-            return Ok(false);
+            return Ok(AdapterStatus::NotInstalled);
         };
-        if is_symlink(dir) {
-            return Ok(false);
+        if is_symlink(dir) || !dir.exists() {
+            return Ok(AdapterStatus::NotInstalled);
         }
-        Ok(
-            is_managed_marker(&read_json_if_present(&dir.join(MARKER_FILE)))
-                && is_current_extension_source(config_path),
-        )
+        if !is_managed_marker(&read_json_if_present(&dir.join(MARKER_FILE))) {
+            return Ok(AdapterStatus::NotInstalled);
+        }
+        if !is_current_extension_source(config_path) {
+            return Ok(AdapterStatus::Unhealthy {
+                reason: "Pi extension source is outdated or modified".to_string(),
+                user_disabled: false,
+            });
+        }
+        Ok(AdapterStatus::Healthy)
     }
 
     fn install(&self, manager: &AgentManager) -> Result<(), AdapterError> {
@@ -116,7 +122,7 @@ fn marker_json() -> Value {
         "app": "copet",
         "integration": "pi",
         "managed": true,
-        "version": 1,
+        "version": 2,
         "installedAtMs": agents_now_ms_for_marker()
     })
 }
@@ -167,15 +173,47 @@ function stringField(value: unknown, keys: string[]): string | undefined {
   return undefined;
 }
 
+function extractToolInput(kind: string, nativeEvent: ExtensionEvent): Record<string, string> | undefined {
+  const out: Record<string, string> = {};
+  if (kind === "user.prompt") {
+    const prompt = stringField(nativeEvent, ["prompt", "message", "text"]);
+    if (prompt) out.subject = prompt;
+  }
+
+  const rawInput =
+    nativeEvent && typeof nativeEvent === "object" && typeof (nativeEvent as any).input === "object"
+      ? ((nativeEvent as any).input as Record<string, unknown>)
+      : undefined;
+
+  if (rawInput) {
+    const filePath = stringField(rawInput, ["filePath", "file_path", "file", "notebook_path"]);
+    if (filePath) out.filePath = filePath;
+    const dirPath = stringField(rawInput, ["path", "cwd", "directory"]);
+    if (dirPath) out.path = dirPath;
+    const command = stringField(rawInput, ["command", "cmd"]);
+    if (command) out.command = command;
+    const pattern = stringField(rawInput, ["pattern", "query"]);
+    if (pattern) out.pattern = pattern;
+    const url = stringField(rawInput, ["url", "uri"]);
+    if (url) out.url = url;
+    const description = stringField(rawInput, ["description", "task", "prompt"]);
+    if (description) out.description = description;
+  }
+
+  if (kind === "tool.failure") {
+    const err = stringField(nativeEvent, ["error", "errorMessage"]);
+    if (err) out.error = err;
+  }
+
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 function payload(kind: string, nativeEvent: ExtensionEvent, ctx: ExtensionContext): RuntimePayload {
   const result: RuntimePayload = { agent: "pi", kind };
   const tool = stringField(nativeEvent, ["toolName", "tool_name", "name"]);
   if (tool) result.tool = tool;
-  const detail = stringField(nativeEvent, ["command", "file_path", "filePath", "path", "url", "prompt", "message"]);
-  if (detail) {
-    const key = detail.startsWith("/") ? "filePath" : "command";
-    result.toolInput = { [key]: detail };
-  }
+  const toolInput = extractToolInput(kind, nativeEvent);
+  if (toolInput) result.toolInput = toolInput;
   const id = sessionId(ctx);
   if (id) result.sessionId = id;
   return result;
@@ -255,12 +293,18 @@ export default function copetPiExtension(pi: ExtensionAPI): void {
   pi.on("before_agent_start", (event, ctx) => {
     send("user.prompt", event, ctx);
   });
+  pi.on("turn_start", (event, ctx) => {
+    const turnIndex = typeof (event as any)?.turnIndex === "number" ? (event as any).turnIndex : 0;
+    if (turnIndex > 0) {
+      send("thinking", event, ctx);
+    }
+  });
   pi.on("tool_call", (event, ctx) => {
     send("tool.before", event, ctx);
   });
   pi.on("tool_result", (event, ctx) => {
     const isError = !!(event && (event as any).isError);
-    send(isError ? "session.error" : "tool.after", event, ctx);
+    send(isError ? "tool.failure" : "tool.after", event, ctx);
   });
   pi.on("agent_end", (event, ctx) => {
     send("session.stop", event, ctx);

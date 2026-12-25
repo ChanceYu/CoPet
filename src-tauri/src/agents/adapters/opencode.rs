@@ -6,20 +6,16 @@ use std::{
 use serde_json::{json, Value};
 
 use super::super::{
-    ensure_parent, read_json_object_optional, read_json_object_required, write_atomic,
-    write_json_atomic, AdapterError, AgentManager, CliAdapter, COPET_MARKER,
+    agents_now_ms_for_marker, read_json_object_optional, write_atomic, write_json_atomic,
+    AdapterError, AdapterStatus, AgentManager, CliAdapter, COPET_MARKER,
 };
 
 pub(super) static ADAPTER: OpenCodeAdapter = OpenCodeAdapter;
-const PLUGIN_ENTRY: &str = "./plugins/copet.js";
 
-/// OpenCode 适配器
-///
-/// 该适配器采用插件注入的方式与 OpenCode 集成：
-/// - 修改文件: `~/.config/opencode/plugins/copet.js` (路径受环境变量影响)
-/// - 改动内容: 创建一个独立的 JavaScript 插件文件。
-///   该插件通过 OpenCode 的插件系统导出 `CoPetPlugin`，监听 TUI 提示、工具执行、
-///   权限询问及会话状态等事件，并通过 `fetch` 直接将事件发送到 CoPet 的运行时服务器。
+const MARKER_FILE: &str = ".copet-managed.json";
+const PLUGIN_FILE: &str = "index.js";
+const LEGACY_PLUGIN_ENTRY: &str = "./plugins/copet.js";
+
 pub(super) struct OpenCodeAdapter;
 
 impl CliAdapter for OpenCodeAdapter {
@@ -32,117 +28,204 @@ impl CliAdapter for OpenCodeAdapter {
     }
 
     fn config_path(&self, home: &Path) -> PathBuf {
-        opencode_config_dir(home).join("plugins").join("copet.js")
+        plugin_dir(home).join(PLUGIN_FILE)
     }
 
-    fn is_installed(
+    fn inspect_status(
         &self,
         _manager: &AgentManager,
         config_path: &Path,
-    ) -> Result<bool, AdapterError> {
-        let plugin_installed = config_path
+    ) -> Result<AdapterStatus, AdapterError> {
+        let Some(dir) = config_path.parent() else {
+            return Ok(AdapterStatus::NotInstalled);
+        };
+        let config_dir = dir
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or_else(|| Path::new(""));
+        let legacy_plugin = config_dir.join("plugins").join("copet.js");
+        let has_legacy_file = legacy_plugin
             .is_file()
-            .then(|| fs::read_to_string(config_path).ok())
+            .then(|| fs::read_to_string(&legacy_plugin).ok())
             .flatten()
             .is_some_and(|content| content.contains(COPET_MARKER));
-        Ok(plugin_installed
-            && opencode_config_has_plugin(&opencode_json_path_for_plugin(config_path))?)
+        let has_legacy_json_entry =
+            has_legacy_opencode_json_entry(&config_dir.join("opencode.json"));
+
+        if is_symlink(dir) {
+            return Ok(AdapterStatus::NotInstalled);
+        }
+
+        if is_managed_marker(&read_json_if_present(&dir.join(MARKER_FILE))) {
+            if is_current_plugin_source(config_path) && !has_legacy_file && !has_legacy_json_entry {
+                return Ok(AdapterStatus::Healthy);
+            }
+            return Ok(AdapterStatus::Unhealthy {
+                reason: "OpenCode plugin source or legacy config entry needs repair".to_string(),
+                user_disabled: false,
+            });
+        }
+
+        if has_legacy_file || has_legacy_json_entry {
+            return Ok(AdapterStatus::Unhealthy {
+                reason: "Legacy OpenCode V1 plugin needs migration to V2 directory layout"
+                    .to_string(),
+                user_disabled: false,
+            });
+        }
+
+        Ok(AdapterStatus::NotInstalled)
     }
 
     fn install(&self, manager: &AgentManager) -> Result<(), AdapterError> {
-        let path = self.config_path(manager.home());
-        let config_path = opencode_json_path(manager.home());
-        manager.backup_file(self.id(), &path)?;
-        manager.backup_file(self.id(), &config_path)?;
-        ensure_parent(&path)?;
-        write_atomic(&path, plugin_source().as_bytes())?;
-        install_opencode_plugin_entry(&config_path)?;
+        let dir = plugin_dir(manager.home());
+        if is_symlink(&dir) {
+            return Err(AdapterError::UnmanagedOpenCodePlugin(dir));
+        }
+        if dir.exists() && !is_managed_marker(&read_json_if_present(&dir.join(MARKER_FILE))) {
+            return Err(AdapterError::UnmanagedOpenCodePlugin(dir));
+        }
+
+        fs::create_dir_all(&dir)?;
+        write_atomic(&dir.join(PLUGIN_FILE), plugin_source().as_bytes())?;
+        write_json_atomic(&dir.join(MARKER_FILE), &marker_json())?;
+
+        cleanup_legacy_v1_artifacts(manager, self.id())?;
         Ok(())
     }
 
     fn uninstall(&self, manager: &AgentManager) -> Result<(), AdapterError> {
-        let path = self.config_path(manager.home());
-        if !path.exists() {
-            return Ok(());
+        let dir = plugin_dir(manager.home());
+        if is_symlink(&dir) {
+            return Err(AdapterError::UnmanagedOpenCodePluginRemoval(dir));
+        }
+        if dir.exists() {
+            if !is_managed_marker(&read_json_if_present(&dir.join(MARKER_FILE))) {
+                return Err(AdapterError::UnmanagedOpenCodePluginRemoval(dir));
+            }
+            fs::remove_dir_all(&dir)?;
         }
 
-        let content = fs::read_to_string(&path)?;
-        if content.contains(COPET_MARKER) {
-            manager.backup_file(self.id(), &path)?;
-            fs::remove_file(&path)?;
-        }
-        let config_path = opencode_json_path(manager.home());
-        if config_path.exists() {
-            manager.backup_file(self.id(), &config_path)?;
-            remove_opencode_plugin_entry(&config_path)?;
-        }
+        cleanup_legacy_v1_artifacts(manager, self.id())?;
         Ok(())
     }
 
     fn executable_names(&self) -> &'static [&'static str] {
         &["opencode"]
     }
+
+    fn desktop_bundle_candidates(&self, _home: &Path, app_roots: &[PathBuf]) -> Vec<PathBuf> {
+        let mut candidates = Vec::new();
+        for root in app_roots {
+            candidates.push(root.join("OpenCode.app"));
+            candidates.push(root.join("Programs").join("OpenCode").join("OpenCode.exe"));
+        }
+        candidates
+    }
 }
 
 fn opencode_config_dir(home: &Path) -> PathBuf {
-    if let Some(path) = env::var_os("OPENCODE_CONFIG_DIR") {
+    if let Some(path) = env::var_os("OPENCODE_CONFIG_DIR").filter(|value| !value.is_empty()) {
         return PathBuf::from(path);
     }
-    if let Some(path) = env::var_os("XDG_CONFIG_HOME") {
+    if let Some(path) = env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty()) {
         return PathBuf::from(path).join("opencode");
     }
     home.join(".config").join("opencode")
 }
 
-fn opencode_json_path(home: &Path) -> PathBuf {
-    opencode_config_dir(home).join("opencode.json")
+fn plugin_dir(home: &Path) -> PathBuf {
+    opencode_config_dir(home).join("plugins").join("copet")
 }
 
-fn opencode_json_path_for_plugin(plugin_path: &Path) -> PathBuf {
-    plugin_path
-        .parent()
-        .and_then(Path::parent)
-        .map(|config_dir| config_dir.join("opencode.json"))
-        .unwrap_or_else(|| PathBuf::from("opencode.json"))
-}
-
-fn opencode_config_has_plugin(path: &Path) -> Result<bool, AdapterError> {
-    Ok(read_json_object_optional(path)?.is_some_and(|value| {
-        value
-            .get("plugin")
-            .and_then(Value::as_array)
-            .is_some_and(|plugins| plugins.iter().any(is_copet_plugin_entry))
-    }))
-}
-
-fn install_opencode_plugin_entry(path: &Path) -> Result<(), AdapterError> {
-    let mut value = read_json_object_optional(path)?.unwrap_or_else(|| json!({}));
-    let object = value
-        .as_object_mut()
-        .ok_or_else(|| AdapterError::InvalidJson(path.to_path_buf()))?;
-    let plugins = object.entry("plugin").or_insert_with(|| json!([]));
-    if !plugins.is_array() {
-        *plugins = json!([]);
+fn cleanup_legacy_v1_artifacts(
+    manager: &AgentManager,
+    adapter_id: &str,
+) -> Result<(), AdapterError> {
+    let config_dir = opencode_config_dir(manager.home());
+    let legacy_plugin = config_dir.join("plugins").join("copet.js");
+    if legacy_plugin.is_file() {
+        if let Ok(content) = fs::read_to_string(&legacy_plugin) {
+            if content.contains(COPET_MARKER) {
+                manager.backup_file(adapter_id, &legacy_plugin)?;
+                fs::remove_file(&legacy_plugin)?;
+            }
+        }
     }
-    let plugins = plugins
-        .as_array_mut()
-        .ok_or_else(|| AdapterError::InvalidJson(path.to_path_buf()))?;
-    if !plugins.iter().any(is_copet_plugin_entry) {
-        plugins.push(json!(PLUGIN_ENTRY));
+
+    let opencode_json = config_dir.join("opencode.json");
+    if opencode_json.is_file() {
+        if let Ok(Some(mut value)) = read_json_object_optional(&opencode_json) {
+            let mut changed = false;
+            let mut remove_plugin_key = false;
+            if let Some(plugins) = value.get_mut("plugin").and_then(Value::as_array_mut) {
+                let before = plugins.len();
+                plugins.retain(|entry| entry.as_str() != Some(LEGACY_PLUGIN_ENTRY));
+                changed = plugins.len() != before;
+                remove_plugin_key = changed && plugins.is_empty();
+            }
+            if remove_plugin_key {
+                if let Some(obj) = value.as_object_mut() {
+                    obj.remove("plugin");
+                }
+            }
+            if changed {
+                manager.backup_file(adapter_id, &opencode_json)?;
+                write_json_atomic(&opencode_json, &value)?;
+            }
+        }
     }
-    write_json_atomic(path, &value)
+
+    Ok(())
 }
 
-fn remove_opencode_plugin_entry(path: &Path) -> Result<(), AdapterError> {
-    let mut value = read_json_object_required(path)?;
-    if let Some(plugins) = value.get_mut("plugin").and_then(Value::as_array_mut) {
-        plugins.retain(|entry| !is_copet_plugin_entry(entry));
-    }
-    write_json_atomic(path, &value)
+fn has_legacy_opencode_json_entry(path: &Path) -> bool {
+    read_json_object_optional(path)
+        .ok()
+        .flatten()
+        .and_then(|value| {
+            value
+                .get("plugin")
+                .and_then(Value::as_array)
+                .map(|plugins| {
+                    plugins
+                        .iter()
+                        .any(|entry| entry.as_str() == Some(LEGACY_PLUGIN_ENTRY))
+                })
+        })
+        .unwrap_or(false)
 }
 
-fn is_copet_plugin_entry(value: &Value) -> bool {
-    value.as_str() == Some(PLUGIN_ENTRY)
+fn read_json_if_present(path: &Path) -> Option<Value> {
+    serde_json::from_slice(&fs::read(path).ok()?).ok()
+}
+
+fn is_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|metadata| metadata.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+fn is_managed_marker(value: &Option<Value>) -> bool {
+    value.as_ref().is_some_and(|value| {
+        value.get("app").and_then(Value::as_str) == Some("copet")
+            && value.get("integration").and_then(Value::as_str) == Some("opencode")
+            && value.get("managed").and_then(Value::as_bool) == Some(true)
+    })
+}
+
+fn is_current_plugin_source(path: &Path) -> bool {
+    fs::read_to_string(path).is_ok_and(|source| source == plugin_source())
+}
+
+fn marker_json() -> Value {
+    json!({
+        "app": "copet",
+        "integration": "opencode",
+        "managed": true,
+        "version": 2,
+        "installedAtMs": agents_now_ms_for_marker()
+    })
 }
 
 fn plugin_source() -> &'static str {
@@ -152,37 +235,52 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 
+const EVENTS_PATH = "/v1/events";
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
+const TIMEOUT_MS = 200;
+
+function endpointUrl(endpoint) {
+  let url;
+  try {
+    url = new URL(endpoint);
+  } catch {
+    return undefined;
+  }
+  const hostname = url.hostname.replace(/^\[|\]$/g, "");
+  if (url.protocol !== "http:") return undefined;
+  if (!LOOPBACK_HOSTS.has(hostname)) return undefined;
+  if (url.pathname !== EVENTS_PATH) return undefined;
+  return url;
+}
+
 function postJson(endpoint, token, payload) {
   return new Promise((resolve) => {
-    let url;
-    try {
-      url = new URL(endpoint);
-    } catch {
-      resolve();
-      return;
-    }
-    if (url.protocol !== "http:") {
+    const url = endpointUrl(endpoint);
+    if (!url) {
       resolve();
       return;
     }
 
     const body = JSON.stringify(payload);
-    const request = http.request({
-      hostname: url.hostname,
-      port: url.port || 80,
-      path: `${url.pathname}${url.search}`,
-      method: "POST",
-      timeout: 800,
-      headers: {
-        "Authorization": `Bearer ${token}`,
-        "Content-Type": "application/json",
-        "Content-Length": Buffer.byteLength(body)
-      }
-    }, (response) => {
-      response.resume();
-      response.on("end", resolve);
-    });
-    request.on("error", resolve);
+    const request = http.request(
+      {
+        hostname: url.hostname,
+        port: url.port || 80,
+        path: `${url.pathname}${url.search}`,
+        method: "POST",
+        timeout: TIMEOUT_MS,
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+          "Content-Length": Buffer.byteLength(body),
+        },
+      },
+      (response) => {
+        response.resume();
+        response.on("end", resolve);
+      },
+    );
+    request.on("error", () => resolve());
     request.on("timeout", () => {
       request.destroy();
       resolve();
@@ -191,7 +289,34 @@ function postJson(endpoint, token, payload) {
   });
 }
 
-async function post(kind, tool, toolInput) {
+function normalizeToolInput(input) {
+  if (!input || typeof input !== "object") return undefined;
+  const out = {};
+  for (const key of ["filePath", "file_path", "path", "command", "pattern", "url", "description", "subject", "prompt"]) {
+    const val = input[key];
+    if (typeof val === "string" && val.trim()) {
+      const normalizedKey = key === "file_path" ? "filePath" : key === "prompt" ? "subject" : key;
+      out[normalizedKey] = val.trim();
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function extractPromptText(event) {
+  if (!event || typeof event !== "object") return undefined;
+  if (typeof event.prompt === "string" && event.prompt.trim()) return event.prompt.trim();
+  if (typeof event.text === "string" && event.text.trim()) return event.text.trim();
+  if (Array.isArray(event.parts)) {
+    for (const part of event.parts) {
+      if (part && part.type === "text" && typeof part.text === "string" && part.text.trim()) {
+        return part.text.trim();
+      }
+    }
+  }
+  return undefined;
+}
+
+async function post(kind, tool, toolInput, sessionId) {
   const runtime = process.env.COPET_RUNTIME_DIR || path.join(os.homedir(), ".copet", "runtime");
   let endpoint = "";
   let token = "";
@@ -202,21 +327,83 @@ async function post(kind, tool, toolInput) {
     return;
   }
   if (!endpoint || !token) return;
-  await postJson(endpoint, token, { agent: "opencode", kind, tool: tool || "", toolInput: toolInput || undefined });
+  const payload = { agent: "opencode", kind };
+  if (tool) payload.tool = tool;
+  if (toolInput) payload.toolInput = toolInput;
+  if (sessionId) payload.sessionId = sessionId;
+  await postJson(endpoint, token, payload);
 }
 
-export const CoPetPlugin = async () => ({
-  event: async (event) => {
-    const type = event.event.type;
-    if (type === "tui.prompt.append") await post("user.prompt", "");
-    else if (type === "permission.asked") await post("permission.waiting", "");
-    else if (type === "session.idle") await post("session.stop", "");
-    else if (type === "session.error") await post("session.error", "");
+/** @type {import("@opencode/plugin").Plugin.Definition} */
+export default {
+  id: "copet",
+  async setup(ctx) {
+    const controller = new AbortController();
+
+    if (ctx?.session?.hook) {
+      await ctx.session.hook("prompt", async (event) => {
+        const subject = extractPromptText(event);
+        await post("user.prompt", undefined, subject ? { subject } : undefined, event?.sessionID);
+      });
+      await ctx.session.hook("context", async (event) => {
+        await post("thinking", undefined, undefined, event?.sessionID);
+      });
+    }
+
+    if (ctx?.tool?.hook) {
+      await ctx.tool.hook("execute.before", async (event) => {
+        const toolName = event?.tool || event?.name;
+        await post("tool.before", toolName, normalizeToolInput(event?.input || event?.args), event?.sessionID);
+      });
+      await ctx.tool.hook("execute.after", async (event) => {
+        const toolName = event?.tool || event?.name;
+        const isError = event?.status === "error" || event?.isError === true || Boolean(event?.error);
+        const toolInput = normalizeToolInput(event?.input || event?.args) || {};
+        if (isError && typeof event?.error === "string" && event.error.trim()) {
+          toolInput.error = event.error.trim();
+        }
+        await post(
+          isError ? "tool.failure" : "tool.after",
+          toolName,
+          Object.keys(toolInput).length > 0 ? toolInput : undefined,
+          event?.sessionID,
+        );
+      });
+    }
+
+    if (ctx?.permission?.hook) {
+      await ctx.permission.hook("evaluate", async (event) => {
+        await post("permission.waiting", undefined, undefined, event?.sessionID);
+      });
+    }
+
+    if (ctx?.event?.subscribe) {
+      void (async () => {
+        try {
+          for await (const raw of ctx.event.subscribe({ signal: controller.signal })) {
+            const evt = raw?.event || raw;
+            const type = evt?.type;
+            const sid = evt?.properties?.sessionID || evt?.sessionID;
+            if (type === "session.idle") {
+              await post("session.stop", undefined, undefined, sid);
+            } else if (type === "session.error") {
+              const err = evt?.properties?.error?.message || evt?.error;
+              await post(
+                "session.error",
+                undefined,
+                typeof err === "string" && err.trim() ? { subject: err.trim() } : undefined,
+                sid,
+              );
+            }
+          }
+        } catch {
+          // Subscription aborted on unload
+        }
+      })();
+    }
+
+    return () => controller.abort();
   },
-  "chat.message": async () => post("user.prompt", ""),
-  "tool.execute.before": async (input, output) => post("tool.before", input?.tool, output?.args),
-  "tool.execute.after": async (input) => post("tool.after", input?.tool, input?.args),
-  "permission.ask": async () => post("permission.waiting", "")
-});
+};
 "#
 }

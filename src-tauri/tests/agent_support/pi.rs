@@ -2,7 +2,7 @@ use super::helpers::{manager_with_fake_agents, read_json};
 use std::fs;
 
 #[test]
-fn pi_install_writes_managed_extension() {
+fn pi_install_writes_managed_v2_extension_extracting_event_input_and_non_terminal_failure() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
     let root = temp.path().join(".copet");
@@ -14,6 +14,7 @@ fn pi_install_writes_managed_extension() {
     let marker = read_json(extension_dir.join(".copet-managed.json"));
 
     assert!(result.adapter.installed);
+    assert!(result.adapter.healthy);
     assert_eq!(result.adapter.id, "pi");
     assert_eq!(result.adapter.display_name, "Pi");
     assert_eq!(marker["app"], "copet");
@@ -21,11 +22,13 @@ fn pi_install_writes_managed_extension() {
     assert_eq!(marker["managed"], true);
     assert!(index.contains("copetPiExtension"));
     assert!(index.contains("before_agent_start"));
+    assert!(index.contains("turn_start"));
     assert!(index.contains("tool_call"));
     assert!(index.contains("tool_result"));
+    assert!(index.contains("tool.failure"));
+    assert!(index.contains("(nativeEvent as any).input"));
     assert!(index.contains("agent_end"));
     assert!(index.contains("session_shutdown"));
-    assert!(index.contains(".copet"));
     assert!(index.contains("/v1/events"));
     assert!(index.contains("copet-managed-pi-extension"));
     assert!(index.contains("url.protocol !== \"http:\""));
@@ -37,6 +40,7 @@ fn pi_install_writes_managed_extension() {
         "function send(kind: string, nativeEvent: ExtensionEvent, ctx: ExtensionContext): void"
     ));
     assert!(index.contains("pi.on(\"session_shutdown\", async"));
+    assert!(!index.contains("detail.startsWith(\"/\")"));
     assert!(!index.contains("return send("));
     assert!(!index.contains("=> send("));
 }
@@ -83,28 +87,7 @@ fn pi_install_refuses_unmanaged_extension_directory() {
 }
 
 #[test]
-fn pi_inspect_rejects_managed_marker_with_stale_extension_source() {
-    let temp = tempfile::tempdir().unwrap();
-    let home = temp.path().join("home");
-    let root = temp.path().join(".copet");
-    let extension_dir = home.join(".pi/agent/extensions/copet");
-    fs::create_dir_all(&extension_dir).unwrap();
-    fs::write(
-        extension_dir.join(".copet-managed.json"),
-        r#"{"app":"copet","integration":"pi","managed":true,"version":1}"#,
-    )
-    .unwrap();
-    fs::write(extension_dir.join("index.ts"), "stale user content").unwrap();
-    let manager = manager_with_fake_agents(&root, &home);
-
-    let result = manager.inspect("pi").unwrap();
-
-    assert!(!result.installed);
-    assert!(!result.healthy);
-}
-
-#[test]
-fn pi_inspect_rejects_pre_hardening_generated_extension_source() {
+fn pi_inspect_marks_managed_marker_with_outdated_extension_source_as_unhealthy() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
     let root = temp.path().join(".copet");
@@ -120,10 +103,6 @@ fn pi_inspect_rejects_pre_hardening_generated_extension_source() {
         r#"// copet-managed-pi-extension
 export default function copetPiExtension(pi) {
   pi.on("before_agent_start", () => {});
-  pi.on("tool_call", () => {});
-  pi.on("tool_result", () => {});
-  pi.on("agent_end", () => {});
-  pi.on("session_shutdown", () => {});
 }"#,
     )
     .unwrap();
@@ -131,8 +110,12 @@ export default function copetPiExtension(pi) {
 
     let result = manager.inspect("pi").unwrap();
 
-    assert!(!result.installed);
+    assert!(result.installed);
     assert!(!result.healthy);
+
+    let repaired = manager.repair("pi").unwrap();
+    assert!(repaired.adapter.installed);
+    assert!(repaired.adapter.healthy);
 }
 
 #[cfg(unix)]

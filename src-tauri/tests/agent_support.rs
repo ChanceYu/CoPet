@@ -16,8 +16,8 @@ mod copilot;
 #[path = "agent_support/cursor.rs"]
 mod cursor;
 
-#[path = "agent_support/gemini.rs"]
-mod gemini;
+#[path = "agent_support/grok.rs"]
+mod grok;
 
 #[path = "agent_support/manager.rs"]
 mod manager;

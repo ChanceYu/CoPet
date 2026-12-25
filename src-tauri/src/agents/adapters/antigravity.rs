@@ -3,40 +3,37 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 
 use super::super::{
-    hook_command, read_json_object_optional, read_json_object_required, write_json_atomic,
-    AdapterError, AgentManager, CliAdapter, HELPER_NAME,
+    is_copet_command_for_adapter, matches_expected_copet_command, platform_hook_command,
+    read_json_object_optional, read_json_object_required, write_json_atomic, AdapterError,
+    AdapterStatus, AgentManager, CliAdapter,
 };
 
 pub(super) static ADAPTER: AntigravityAdapter = AntigravityAdapter;
 
 const HOOK_KEY: &str = "copet-antigravity";
+const TIMEOUT_SEC: u64 = 3;
 
 struct AntigravityEvent {
     cli_event: &'static str,
     matcher: Option<&'static str>,
-    kind: &'static str,
 }
 
 const EVENTS: &[AntigravityEvent] = &[
     AntigravityEvent {
+        cli_event: "PreInvocation",
+        matcher: None,
+    },
+    AntigravityEvent {
         cli_event: "PreToolUse",
         matcher: Some("*"),
-        kind: "tool.before",
     },
     AntigravityEvent {
         cli_event: "PostToolUse",
         matcher: Some("*"),
-        kind: "tool.after",
-    },
-    AntigravityEvent {
-        cli_event: "PostInvocation",
-        matcher: None,
-        kind: "user.prompt",
     },
     AntigravityEvent {
         cli_event: "Stop",
         matcher: None,
-        kind: "session.stop",
     },
 ];
 
@@ -55,19 +52,69 @@ impl CliAdapter for AntigravityAdapter {
         home.join(".gemini").join("config").join("hooks.json")
     }
 
-    fn is_installed(
+    fn inspect_status(
         &self,
-        _manager: &AgentManager,
+        manager: &AgentManager,
         config_path: &Path,
-    ) -> Result<bool, AdapterError> {
-        antigravity_config_has_copet_hooks(config_path, self.id())
+    ) -> Result<AdapterStatus, AdapterError> {
+        let Some(value) = read_json_object_optional(config_path)? else {
+            return Ok(AdapterStatus::NotInstalled);
+        };
+        let Some(entry) = value.get(HOOK_KEY).and_then(Value::as_object) else {
+            return Ok(AdapterStatus::NotInstalled);
+        };
+
+        if !entry_has_any_copet_command(entry, self.id()) {
+            return Ok(AdapterStatus::NotInstalled);
+        }
+
+        if entry.get("enabled").and_then(Value::as_bool) == Some(false) {
+            return Ok(AdapterStatus::Unhealthy {
+                reason: "CoPet hook is disabled in Antigravity hooks.json".to_string(),
+                user_disabled: true,
+            });
+        }
+
+        if entry.get("PostInvocation").is_some() {
+            return Ok(AdapterStatus::Unhealthy {
+                reason: "Legacy Antigravity hook configuration needs upgrade".to_string(),
+                user_disabled: false,
+            });
+        }
+
+        let expected_helper = manager.expected_command_helper_path();
+        let enabled_ok = entry.get("enabled").and_then(Value::as_bool) == Some(true);
+        let events_ok = EVENTS.iter().all(|event| {
+            entry
+                .get(event.cli_event)
+                .and_then(Value::as_array)
+                .is_some_and(|items| {
+                    event_matches_expected(items, self.id(), event, &expected_helper)
+                })
+        });
+
+        if !enabled_ok || !events_ok {
+            return Ok(AdapterStatus::Unhealthy {
+                reason: "Antigravity hook configuration is incomplete or outdated".to_string(),
+                user_disabled: false,
+            });
+        }
+
+        if !manager.shims_exist() {
+            return Ok(AdapterStatus::Unhealthy {
+                reason: "CoPet hook shim script is missing".to_string(),
+                user_disabled: false,
+            });
+        }
+
+        Ok(AdapterStatus::Healthy)
     }
 
     fn install(&self, manager: &AgentManager) -> Result<(), AdapterError> {
         let path = self.config_path(manager.home());
         manager.backup_file(self.id(), &path)?;
         let mut value = read_json_object_optional(&path)?.unwrap_or_else(|| json!({}));
-        install_antigravity_hook_entry(&mut value, self.id(), &manager.helper_path(), &path)?;
+        install_antigravity_hook_entry(&mut value, self.id(), manager, &path)?;
         write_json_atomic(&path, &value)
     }
 
@@ -86,14 +133,29 @@ impl CliAdapter for AntigravityAdapter {
     }
 
     fn executable_names(&self) -> &'static [&'static str] {
-        &["agy"]
+        &["agy", "antigravity"]
+    }
+
+    fn desktop_bundle_candidates(&self, _home: &Path, app_roots: &[PathBuf]) -> Vec<PathBuf> {
+        let mut candidates = Vec::new();
+        for root in app_roots {
+            candidates.push(root.join("Antigravity.app"));
+            candidates.push(root.join("Antigravity IDE.app"));
+            candidates.push(
+                root.join("Programs")
+                    .join("Antigravity")
+                    .join("Antigravity.exe"),
+            );
+            candidates.push(root.join("Antigravity").join("antigravity"));
+        }
+        candidates
     }
 }
 
 fn install_antigravity_hook_entry(
     value: &mut Value,
     adapter_id: &str,
-    helper_path: &Path,
+    manager: &AgentManager,
     path: &Path,
 ) -> Result<(), AdapterError> {
     let object = value
@@ -101,20 +163,21 @@ fn install_antigravity_hook_entry(
         .ok_or_else(|| AdapterError::InvalidJson(path.to_path_buf()))?;
     object.insert(
         HOOK_KEY.to_string(),
-        antigravity_hook_entry(adapter_id, helper_path),
+        antigravity_hook_entry(adapter_id, manager),
     );
     Ok(())
 }
 
-fn antigravity_hook_entry(adapter_id: &str, helper_path: &Path) -> Value {
+fn antigravity_hook_entry(adapter_id: &str, manager: &AgentManager) -> Value {
     let mut entry = serde_json::Map::new();
+    entry.insert("enabled".to_string(), json!(true));
 
     for event in EVENTS {
-        let command = hook_command(adapter_id, helper_path, event.kind);
+        let command = platform_hook_command(manager, adapter_id, event.cli_event);
         let handler = json!({
             "type": "command",
             "command": command,
-            "timeout": 1
+            "timeout": TIMEOUT_SEC
         });
 
         let value = if let Some(matcher) = event.matcher {
@@ -132,72 +195,73 @@ fn antigravity_hook_entry(adapter_id: &str, helper_path: &Path) -> Value {
     Value::Object(entry)
 }
 
-fn antigravity_config_has_copet_hooks(path: &Path, adapter_id: &str) -> Result<bool, AdapterError> {
-    let Some(value) = read_json_object_optional(path)? else {
-        return Ok(false);
-    };
-    let Some(entry) = value.get(HOOK_KEY).and_then(Value::as_object) else {
-        return Ok(false);
-    };
-
-    Ok(EVENTS.iter().all(|event| {
-        entry
-            .get(event.cli_event)
-            .and_then(Value::as_array)
-            .is_some_and(|items| event_has_copet_command(items, adapter_id, event))
-    }))
+fn entry_has_any_copet_command(entry: &serde_json::Map<String, Value>, adapter_id: &str) -> bool {
+    entry.values().any(|items| {
+        items.as_array().is_some_and(|items| {
+            items.iter().any(|item| {
+                item.get("command")
+                    .and_then(Value::as_str)
+                    .is_some_and(|cmd| is_copet_command_for_adapter(cmd, adapter_id))
+                    || item
+                        .get("hooks")
+                        .and_then(Value::as_array)
+                        .is_some_and(|handlers| {
+                            handlers.iter().any(|handler| {
+                                handler
+                                    .get("command")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|cmd| {
+                                        is_copet_command_for_adapter(cmd, adapter_id)
+                                    })
+                            })
+                        })
+            })
+        })
+    })
 }
 
-fn event_has_copet_command(items: &[Value], adapter_id: &str, event: &AntigravityEvent) -> bool {
-    if event.matcher.is_some() {
+fn event_matches_expected(
+    items: &[Value],
+    adapter_id: &str,
+    event: &AntigravityEvent,
+    expected_helper: &Path,
+) -> bool {
+    if let Some(expected_matcher) = event.matcher {
         return items.iter().any(|group| {
-            group.get("matcher").and_then(Value::as_str) == event.matcher
+            group.get("matcher").and_then(Value::as_str) == Some(expected_matcher)
                 && group
                     .get("hooks")
                     .and_then(Value::as_array)
                     .is_some_and(|handlers| {
-                        handlers_have_copet_kind(handlers, adapter_id, event.kind)
+                        handlers.iter().any(|handler| {
+                            handler_matches_expected(
+                                handler,
+                                adapter_id,
+                                event.cli_event,
+                                expected_helper,
+                            )
+                        })
                     })
         });
     }
 
-    handlers_have_copet_kind(items, adapter_id, event.kind)
+    items.iter().any(|handler| {
+        handler_matches_expected(handler, adapter_id, event.cli_event, expected_helper)
+    })
 }
 
-fn handlers_have_copet_kind(handlers: &[Value], adapter_id: &str, kind: &str) -> bool {
-    handlers.iter().any(|handler| {
-        handler
+fn handler_matches_expected(
+    handler: &Value,
+    adapter_id: &str,
+    cli_event: &str,
+    expected_helper: &Path,
+) -> bool {
+    handler.get("type").and_then(Value::as_str) == Some("command")
+        && handler.get("timeout").and_then(Value::as_u64) == Some(TIMEOUT_SEC)
+        && handler
             .get("command")
             .and_then(Value::as_str)
-            .is_some_and(|command| is_antigravity_copet_command(command, adapter_id, kind))
-    })
-}
-
-fn is_antigravity_copet_command(command: &str, adapter_id: &str, kind: &str) -> bool {
-    command.split(';').any(|segment| {
-        segment
-            .trim()
-            .strip_prefix("then ")
-            .is_some_and(|invocation| invocation_matches_copet_helper(invocation, adapter_id, kind))
-    })
-}
-
-fn invocation_matches_copet_helper(invocation: &str, adapter_id: &str, kind: &str) -> bool {
-    let Some(rest) = invocation.strip_prefix('\'') else {
-        return false;
-    };
-    let Some(end_quote) = rest.find('\'') else {
-        return false;
-    };
-
-    let helper_path = &rest[..end_quote];
-    let helper_file_name = Path::new(helper_path)
-        .file_name()
-        .and_then(|name| name.to_str());
-    if helper_file_name != Some(HELPER_NAME) {
-        return false;
-    }
-
-    let args = rest[end_quote + 1..].trim();
-    args == format!("{adapter_id} {kind}")
+            .is_some_and(|command| {
+                matches_expected_copet_command(command, adapter_id, cli_event, expected_helper)
+            })
 }

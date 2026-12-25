@@ -10,16 +10,18 @@ use std::{
 
 pub(crate) const COPET_MARKER: &str = "copet-managed-hook";
 pub(crate) const HELPER_NAME: &str = "copet-hook.sh";
+pub(crate) const HELPER_CMD_NAME: &str = "copet-hook.cmd";
+pub(crate) const HELPER_PS1_NAME: &str = "copet-hook.ps1";
 
 static ADAPTERS: [&dyn CliAdapter; 8] = [
     adapters::CLAUDE_CODE,
     adapters::CODEX,
     adapters::ANTIGRAVITY,
+    adapters::GROK,
     adapters::OPENCODE,
     adapters::CURSOR,
     adapters::COPILOT,
     adapters::PI,
-    adapters::GEMINI,
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +54,13 @@ pub struct AutoInstallFailure {
     pub error: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AdapterStatus {
+    NotInstalled,
+    Healthy,
+    Unhealthy { reason: String, user_disabled: bool },
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum AdapterError {
     #[error("unknown adapter '{0}'")]
@@ -73,6 +82,10 @@ pub enum AdapterError {
         display_name: String,
         platform: &'static str,
     },
+    #[error("OpenCode plugin directory already exists and is not CoPet-managed: {0}")]
+    UnmanagedOpenCodePlugin(PathBuf),
+    #[error("OpenCode plugin directory is not CoPet-managed: {0}")]
+    UnmanagedOpenCodePluginRemoval(PathBuf),
     #[error("Pi extension directory already exists and is not CoPet-managed: {0}")]
     UnmanagedPiExtension(PathBuf),
     #[error("Pi extension directory is not CoPet-managed: {0}")]
@@ -86,14 +99,17 @@ pub(crate) trait CliAdapter: Sync {
     fn ensure_supported(&self) -> Result<(), AdapterError> {
         Ok(())
     }
-    fn is_installed(
+    fn inspect_status(
         &self,
         manager: &AgentManager,
         config_path: &Path,
-    ) -> Result<bool, AdapterError>;
+    ) -> Result<AdapterStatus, AdapterError>;
     fn install(&self, manager: &AgentManager) -> Result<(), AdapterError>;
     fn uninstall(&self, manager: &AgentManager) -> Result<(), AdapterError>;
     fn executable_names(&self) -> &'static [&'static str];
+    fn desktop_bundle_candidates(&self, _home: &Path, _app_roots: &[PathBuf]) -> Vec<PathBuf> {
+        Vec::new()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -101,6 +117,8 @@ pub struct AgentManager {
     copet_root: PathBuf,
     home: PathBuf,
     executable_search_paths: Vec<PathBuf>,
+    app_search_roots: Vec<PathBuf>,
+    hook_binary: PathBuf,
 }
 
 impl AgentManager {
@@ -108,7 +126,8 @@ impl AgentManager {
         let home = dirs::home_dir().ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "home directory was not found")
         })?;
-        Ok(Self::new(copet_root, home))
+        let app_roots = default_system_app_search_roots(&home);
+        Ok(Self::new(copet_root, home).with_app_search_roots(app_roots))
     }
 
     pub fn new(copet_root: impl Into<PathBuf>, home: impl Into<PathBuf>) -> Self {
@@ -127,13 +146,16 @@ impl AgentManager {
         executable_search_paths: Vec<PathBuf>,
     ) -> Self {
         let home = home.into();
+        let app_search_roots = vec![home.join("Applications")];
         Self {
             copet_root: copet_root.into(),
             executable_search_paths: executable_search_paths_with_defaults(
                 &home,
                 executable_search_paths,
             ),
+            app_search_roots,
             home,
+            hook_binary: default_hook_binary(),
         }
     }
 
@@ -146,7 +168,19 @@ impl AgentManager {
             copet_root: copet_root.into(),
             home: home.into(),
             executable_search_paths,
+            app_search_roots: Vec::new(),
+            hook_binary: default_hook_binary(),
         }
+    }
+
+    pub fn with_app_search_roots(mut self, app_search_roots: Vec<PathBuf>) -> Self {
+        self.app_search_roots = app_search_roots;
+        self
+    }
+
+    pub fn with_hook_binary(mut self, hook_binary: impl Into<PathBuf>) -> Self {
+        self.hook_binary = hook_binary.into();
+        self
     }
 
     pub fn list(&self) -> Result<Vec<AdapterSummary>, AdapterError> {
@@ -159,21 +193,28 @@ impl AgentManager {
     pub fn inspect(&self, id: &str) -> Result<AdapterSummary, AdapterError> {
         let adapter = adapter_by_id(id)?;
         let config_path = adapter.config_path(&self.home);
-        let installed = adapter.is_installed(self, &config_path)?;
+        let status = adapter.inspect_status(self, &config_path)?;
+        let (installed, healthy, message) = match status {
+            AdapterStatus::Healthy => (true, true, "CoPet hook installed".to_string()),
+            AdapterStatus::Unhealthy { reason, .. } => (true, false, reason),
+            AdapterStatus::NotInstalled => (
+                false,
+                false,
+                if config_path.exists() {
+                    "Configuration found; CoPet hook not installed".to_string()
+                } else {
+                    "Configuration path not created yet".to_string()
+                },
+            ),
+        };
 
         Ok(AdapterSummary {
             id: adapter.id().to_string(),
             display_name: adapter.display_name().to_string(),
             config_path: config_path.to_string_lossy().into_owned(),
             installed,
-            healthy: installed,
-            message: if installed {
-                "CoPet hook installed".to_string()
-            } else if config_path.exists() {
-                "Configuration found; CoPet hook not installed".to_string()
-            } else {
-                "Configuration path not created yet".to_string()
-            },
+            healthy,
+            message,
         })
     }
 
@@ -199,8 +240,60 @@ impl AgentManager {
     }
 
     pub fn repair(&self, id: &str) -> Result<AdapterOperationResult, AdapterError> {
-        self.uninstall(id)?;
-        self.install(id)
+        let adapter = adapter_by_id(id)?;
+        adapter.ensure_supported()?;
+        let was_installed = self
+            .inspect(adapter.id())
+            .map(|summary| summary.installed)
+            .unwrap_or(false);
+        if !was_installed {
+            self.ensure_agent_executable(adapter)?;
+        }
+        adapter.uninstall(self)?;
+        self.remove_metadata(adapter.id())?;
+        self.ensure_helper()?;
+        adapter.install(self)?;
+        self.write_metadata(adapter.id(), adapter.config_path(&self.home), true)?;
+        Ok(AdapterOperationResult {
+            adapter: self.inspect(adapter.id())?,
+        })
+    }
+
+    pub fn sync_installed_agents_on_startup(&self) {
+        let _ = self.cleanup_retired_gemini_adapter();
+        let _ = self.ensure_helper();
+
+        for adapter in ADAPTERS {
+            let config_path = adapter.config_path(&self.home);
+            match adapter.inspect_status(self, &config_path) {
+                Ok(AdapterStatus::Unhealthy {
+                    user_disabled: false,
+                    ..
+                }) => {
+                    let _ = self.repair(adapter.id());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub fn cleanup_retired_gemini_adapter(&self) -> Result<bool, AdapterError> {
+        let metadata_path = self.metadata_path("gemini");
+        if !metadata_path.exists() {
+            return Ok(false);
+        }
+
+        let gemini_settings = self.home.join(".gemini").join("settings.json");
+        if gemini_settings.exists() {
+            self.backup_file("gemini", &gemini_settings)?;
+            if let Ok(mut value) = read_json_object_required(&gemini_settings) {
+                remove_copet_hooks(&mut value, "gemini");
+                write_json_atomic(&gemini_settings, &value)?;
+            }
+        }
+
+        fs::remove_file(&metadata_path)?;
+        Ok(true)
     }
 
     pub fn auto_install_detected_agents(&self) -> AutoInstallSummary {
@@ -208,7 +301,7 @@ impl AgentManager {
 
         for adapter in ADAPTERS {
             let adapter_id = adapter.id().to_string();
-            if !self.adapter_executable_available(adapter) {
+            if !self.adapter_available(adapter) {
                 summary.skipped.push(adapter_id);
                 continue;
             }
@@ -248,15 +341,44 @@ impl AgentManager {
         self.copet_root.join("hooks").join(HELPER_NAME)
     }
 
-    fn adapter_executable_available(&self, adapter: &dyn CliAdapter) -> bool {
+    pub(crate) fn helper_cmd_path(&self) -> PathBuf {
+        self.copet_root.join("hooks").join(HELPER_CMD_NAME)
+    }
+
+    pub(crate) fn helper_ps1_path(&self) -> PathBuf {
+        self.copet_root.join("hooks").join(HELPER_PS1_NAME)
+    }
+
+    pub(crate) fn expected_command_helper_path(&self) -> PathBuf {
+        #[cfg(windows)]
+        {
+            self.helper_cmd_path()
+        }
+        #[cfg(not(windows))]
+        {
+            self.helper_path()
+        }
+    }
+
+    pub(crate) fn shims_exist(&self) -> bool {
+        self.helper_path().is_file()
+            && self.helper_cmd_path().is_file()
+            && self.helper_ps1_path().is_file()
+    }
+
+    fn adapter_available(&self, adapter: &dyn CliAdapter) -> bool {
         adapter
             .executable_names()
             .iter()
             .any(|name| self.executable_exists(name))
+            || adapter
+                .desktop_bundle_candidates(&self.home, &self.app_search_roots)
+                .iter()
+                .any(|candidate| desktop_candidate_exists(candidate))
     }
 
     fn ensure_agent_executable(&self, adapter: &dyn CliAdapter) -> Result<(), AdapterError> {
-        if self.adapter_executable_available(adapter) {
+        if self.adapter_available(adapter) {
             return Ok(());
         }
 
@@ -297,15 +419,21 @@ impl AgentManager {
     }
 
     pub(crate) fn ensure_helper(&self) -> Result<(), AdapterError> {
-        let path = self.helper_path();
-        ensure_parent(&path)?;
-        write_atomic(&path, helper_script().as_bytes())?;
+        let sh_path = self.helper_path();
+        let cmd_path = self.helper_cmd_path();
+        let ps1_path = self.helper_ps1_path();
+        ensure_parent(&sh_path)?;
+
+        write_atomic(&sh_path, helper_sh_script(&self.hook_binary).as_bytes())?;
+        write_atomic(&cmd_path, helper_cmd_script(&self.hook_binary).as_bytes())?;
+        write_atomic(&ps1_path, helper_ps1_script(&self.hook_binary).as_bytes())?;
+
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mut permissions = fs::metadata(&path)?.permissions();
+            let mut permissions = fs::metadata(&sh_path)?.permissions();
             permissions.set_mode(0o755);
-            fs::set_permissions(&path, permissions)?;
+            fs::set_permissions(&sh_path, permissions)?;
         }
         Ok(())
     }
@@ -343,6 +471,10 @@ impl AgentManager {
     }
 }
 
+fn default_hook_binary() -> PathBuf {
+    env::current_exe().unwrap_or_else(|_| PathBuf::from("CoPet"))
+}
+
 fn adapter_by_id(id: &str) -> Result<&'static dyn CliAdapter, AdapterError> {
     ADAPTERS
         .iter()
@@ -352,30 +484,25 @@ fn adapter_by_id(id: &str) -> Result<&'static dyn CliAdapter, AdapterError> {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct HookEvent {
+pub(crate) struct HookEventSpec {
     pub cli_event: &'static str,
     pub matcher: Option<&'static str>,
-    pub kind: &'static str,
+    pub timeout_sec: u64,
+    pub async_exec: bool,
+    pub include_windows_command: bool,
+    pub fail_closed: Option<bool>,
 }
 
 pub(crate) fn install_json_hooks(
     manager: &AgentManager,
     adapter_id: &str,
     path: &Path,
-    events: &[HookEvent],
-    timeout: u64,
+    events: &[HookEventSpec],
 ) -> Result<(), AdapterError> {
     manager.backup_file(adapter_id, path)?;
     let mut value = read_json_object_optional(path)?.unwrap_or_else(|| json!({}));
     remove_copet_hooks(&mut value, adapter_id);
-    merge_hook_entries(
-        &mut value,
-        adapter_id,
-        &manager.helper_path(),
-        events,
-        timeout,
-        path,
-    )?;
+    merge_hook_entries(&mut value, adapter_id, manager, events, path)?;
     write_json_atomic(path, &value)?;
     Ok(())
 }
@@ -396,72 +523,174 @@ pub(crate) fn remove_json_hooks(
     Ok(())
 }
 
-pub(crate) fn json_config_has_copet_hook(
-    path: &Path,
-    adapter_id: &str,
-) -> Result<bool, AdapterError> {
-    Ok(read_json_object_optional(path)?.is_some_and(|value| {
-        value
-            .get("hooks")
-            .and_then(Value::as_object)
-            .is_some_and(|hooks| {
-                hooks.values().any(|groups| {
-                    groups.as_array().is_some_and(|groups| {
-                        groups
-                            .iter()
-                            .any(|group| hook_group_has_copet_command(group, adapter_id))
-                    })
+pub(crate) fn json_has_any_copet_command(value: &Value, adapter_id: &str) -> bool {
+    value
+        .get("hooks")
+        .and_then(Value::as_object)
+        .is_some_and(|hooks| {
+            hooks.values().any(|groups| {
+                groups.as_array().is_some_and(|groups| {
+                    groups
+                        .iter()
+                        .any(|group| hook_group_has_copet_command(group, adapter_id))
                 })
             })
-    }))
+        })
 }
 
-pub(crate) fn json_config_has_copet_hooks(
+pub(crate) fn inspect_json_hooks_status(
+    manager: &AgentManager,
     path: &Path,
     adapter_id: &str,
-    events: &[HookEvent],
-) -> Result<bool, AdapterError> {
+    display_name: &str,
+    events: &[HookEventSpec],
+) -> Result<AdapterStatus, AdapterError> {
     let Some(value) = read_json_object_optional(path)? else {
-        return Ok(false);
+        return Ok(AdapterStatus::NotInstalled);
     };
+    if !json_has_any_copet_command(&value, adapter_id) {
+        return Ok(AdapterStatus::NotInstalled);
+    }
+
     let Some(hooks) = value.get("hooks").and_then(Value::as_object) else {
-        return Ok(false);
+        return Ok(AdapterStatus::Unhealthy {
+            reason: format!("{display_name} hook configuration is incomplete or outdated"),
+            user_disabled: false,
+        });
     };
 
-    Ok(events.iter().all(|event| {
-        hooks
-            .get(event.cli_event)
-            .and_then(Value::as_array)
-            .is_some_and(|groups| {
-                groups
-                    .iter()
-                    .any(|group| hook_group_matches_event(group, adapter_id, event))
-            })
-    }))
+    let total_copet_handlers = count_copet_handlers(hooks, adapter_id);
+    let all_expected_match = total_copet_handlers == events.len()
+        && events.iter().all(|event| {
+            hooks
+                .get(event.cli_event)
+                .and_then(Value::as_array)
+                .is_some_and(|groups| {
+                    groups
+                        .iter()
+                        .any(|group| hook_group_matches_spec(group, adapter_id, manager, event))
+                })
+        });
+
+    if !all_expected_match {
+        return Ok(AdapterStatus::Unhealthy {
+            reason: format!("{display_name} hook configuration is incomplete or outdated"),
+            user_disabled: false,
+        });
+    }
+
+    if !manager.shims_exist() {
+        return Ok(AdapterStatus::Unhealthy {
+            reason: "CoPet hook shim script is missing".to_string(),
+            user_disabled: false,
+        });
+    }
+
+    Ok(AdapterStatus::Healthy)
 }
 
-fn hook_group_matches_event(group: &Value, adapter_id: &str, event: &HookEvent) -> bool {
-    if let Some(expected_matcher) = event.matcher {
-        let matcher = group.get("matcher").and_then(Value::as_str);
-        if matcher != Some(expected_matcher) {
-            return false;
-        }
+fn count_copet_handlers(hooks: &serde_json::Map<String, Value>, adapter_id: &str) -> usize {
+    hooks
+        .values()
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(|group| group.get("hooks").and_then(Value::as_array))
+        .flatten()
+        .filter(|handler| handler_is_copet_owned(handler, adapter_id))
+        .count()
+}
+
+fn hook_group_matches_spec(
+    group: &Value,
+    adapter_id: &str,
+    manager: &AgentManager,
+    event: &HookEventSpec,
+) -> bool {
+    let matcher = group.get("matcher").and_then(Value::as_str);
+    if matcher != event.matcher {
+        return false;
     }
 
     group
         .get("hooks")
         .and_then(Value::as_array)
         .is_some_and(|handlers| {
-            handlers.iter().any(|handler| {
-                handler
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .is_some_and(|command| {
-                        is_copet_command(command, adapter_id)
-                            && command.contains(&format!(" {}", event.kind))
-                    })
-            })
+            handlers
+                .iter()
+                .any(|handler| handler_matches_spec(handler, adapter_id, manager, event))
         })
+}
+
+fn handler_matches_spec(
+    handler: &Value,
+    adapter_id: &str,
+    manager: &AgentManager,
+    event: &HookEventSpec,
+) -> bool {
+    if handler.get("type").and_then(Value::as_str) != Some("command") {
+        return false;
+    }
+    if handler.get("timeout").and_then(Value::as_u64) != Some(event.timeout_sec) {
+        return false;
+    }
+    if handler.get("statusMessage").is_some() {
+        return false;
+    }
+
+    let async_val = handler.get("async").and_then(Value::as_bool);
+    if event.async_exec {
+        if async_val != Some(true) {
+            return false;
+        }
+    } else if async_val.is_some() {
+        return false;
+    }
+
+    let fail_closed = handler.get("failClosed").and_then(Value::as_bool);
+    if fail_closed != event.fail_closed {
+        return false;
+    }
+
+    if event.include_windows_command {
+        let cmd_ok = handler
+            .get("command")
+            .and_then(Value::as_str)
+            .is_some_and(|cmd| {
+                matches_expected_copet_command(
+                    cmd,
+                    adapter_id,
+                    event.cli_event,
+                    &manager.helper_path(),
+                )
+            });
+        let win_ok = handler
+            .get("commandWindows")
+            .and_then(Value::as_str)
+            .is_some_and(|cmd| {
+                matches_expected_copet_command(
+                    cmd,
+                    adapter_id,
+                    event.cli_event,
+                    &manager.helper_cmd_path(),
+                )
+            });
+        cmd_ok && win_ok
+    } else {
+        if handler.get("commandWindows").is_some() {
+            return false;
+        }
+        handler
+            .get("command")
+            .and_then(Value::as_str)
+            .is_some_and(|cmd| {
+                matches_expected_copet_command(
+                    cmd,
+                    adapter_id,
+                    event.cli_event,
+                    &manager.expected_command_helper_path(),
+                )
+            })
+    }
 }
 
 fn hook_group_has_copet_command(group: &Value, adapter_id: &str) -> bool {
@@ -469,21 +698,28 @@ fn hook_group_has_copet_command(group: &Value, adapter_id: &str) -> bool {
         .get("hooks")
         .and_then(Value::as_array)
         .is_some_and(|handlers| {
-            handlers.iter().any(|handler| {
-                handler
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .is_some_and(|command| is_copet_command(command, adapter_id))
-            })
+            handlers
+                .iter()
+                .any(|handler| handler_is_copet_owned(handler, adapter_id))
         })
+}
+
+pub(crate) fn handler_is_copet_owned(handler: &Value, adapter_id: &str) -> bool {
+    handler
+        .get("command")
+        .and_then(Value::as_str)
+        .is_some_and(|command| is_copet_command_for_adapter(command, adapter_id))
+        || handler
+            .get("commandWindows")
+            .and_then(Value::as_str)
+            .is_some_and(|command| is_copet_command_for_adapter(command, adapter_id))
 }
 
 fn merge_hook_entries(
     value: &mut Value,
     adapter_id: &str,
-    helper_path: &Path,
-    events: &[HookEvent],
-    timeout: u64,
+    manager: &AgentManager,
+    events: &[HookEventSpec],
     path: &Path,
 ) -> Result<(), AdapterError> {
     let object = value
@@ -495,28 +731,58 @@ fn merge_hook_entries(
         .ok_or_else(|| AdapterError::InvalidJson(path.to_path_buf()))?;
 
     for event in events {
-        let mut group = json!({
-            "hooks": [{
-                "type": "command",
-                "command": hook_command(adapter_id, helper_path, event.kind),
-                "timeout": timeout,
-                "statusMessage": "Updating CoPet"
-            }]
-        });
-        if let Some(matcher) = event.matcher {
-            group["matcher"] = json!(matcher);
+        let mut handler = serde_json::Map::new();
+        handler.insert("type".to_string(), json!("command"));
+
+        if event.include_windows_command {
+            handler.insert(
+                "command".to_string(),
+                json!(unix_hook_command(
+                    adapter_id,
+                    &manager.helper_path(),
+                    event.cli_event
+                )),
+            );
+            handler.insert(
+                "commandWindows".to_string(),
+                json!(windows_cmd_hook_command(
+                    adapter_id,
+                    &manager.helper_cmd_path(),
+                    event.cli_event
+                )),
+            );
+        } else {
+            handler.insert(
+                "command".to_string(),
+                json!(platform_hook_command(manager, adapter_id, event.cli_event)),
+            );
         }
+
+        handler.insert("timeout".to_string(), json!(event.timeout_sec));
+        if event.async_exec {
+            handler.insert("async".to_string(), json!(true));
+        }
+        if let Some(fail_closed) = event.fail_closed {
+            handler.insert("failClosed".to_string(), json!(fail_closed));
+        }
+
+        let mut group = serde_json::Map::new();
+        if let Some(matcher) = event.matcher {
+            group.insert("matcher".to_string(), json!(matcher));
+        }
+        group.insert("hooks".to_string(), json!([Value::Object(handler)]));
+
         hooks_object
             .entry(event.cli_event)
             .or_insert_with(|| json!([]))
             .as_array_mut()
             .ok_or_else(|| AdapterError::InvalidJson(path.to_path_buf()))?
-            .insert(0, group);
+            .push(Value::Object(group));
     }
     Ok(())
 }
 
-fn remove_copet_hooks(value: &mut Value, adapter_id: &str) {
+pub(crate) fn remove_copet_hooks(value: &mut Value, adapter_id: &str) {
     let Some(hooks) = value.get_mut("hooks").and_then(Value::as_object_mut) else {
         return;
     };
@@ -526,12 +792,7 @@ fn remove_copet_hooks(value: &mut Value, adapter_id: &str) {
         };
         for group in groups.iter_mut() {
             if let Some(handlers) = group.get_mut("hooks").and_then(Value::as_array_mut) {
-                handlers.retain(|handler| {
-                    !handler
-                        .get("command")
-                        .and_then(Value::as_str)
-                        .is_some_and(|command| is_copet_command(command, adapter_id))
-                });
+                handlers.retain(|handler| !handler_is_copet_owned(handler, adapter_id));
             }
         }
         groups.retain(|group| {
@@ -543,112 +804,389 @@ fn remove_copet_hooks(value: &mut Value, adapter_id: &str) {
     }
 }
 
-fn is_copet_command(command: &str, adapter_id: &str) -> bool {
-    command.contains(HELPER_NAME) && command.contains(&format!(" {adapter_id} "))
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedCopetCommand {
+    pub helper_path: String,
+    pub adapter_id: String,
+    pub event_arg: String,
 }
 
-fn hook_command(adapter_id: &str, helper_path: &Path, kind: &str) -> String {
+pub(crate) fn is_copet_command_for_adapter(command: &str, expected_adapter_id: &str) -> bool {
+    parse_copet_hook_command(command).is_some_and(|parsed| parsed.adapter_id == expected_adapter_id)
+}
+
+pub(crate) fn matches_expected_copet_command(
+    command: &str,
+    expected_adapter_id: &str,
+    expected_cli_event: &str,
+    expected_helper_path: &Path,
+) -> bool {
+    parse_copet_hook_command(command).is_some_and(|parsed| {
+        parsed.adapter_id == expected_adapter_id
+            && parsed.event_arg == expected_cli_event
+            && parsed.helper_path == expected_helper_path.to_string_lossy()
+    })
+}
+
+pub(crate) fn parse_copet_hook_command(command: &str) -> Option<ParsedCopetCommand> {
+    parse_unix_copet_hook_command(command)
+        .or_else(|| parse_windows_cmd_copet_hook_command(command))
+        .or_else(|| parse_powershell_copet_hook_command(command))
+}
+
+fn parse_unix_copet_hook_command(command: &str) -> Option<ParsedCopetCommand> {
+    let rest = command.strip_prefix("if [ -f ")?;
+    let (guard_segment, after_then) = split_once_unquoted(rest, "; then ")?;
+    let (then_invocation, _) = split_once_unquoted(after_then, "; else ")?;
+    let (guard_path, guard_tail) = parse_shell_quoted_word(guard_segment.trim())?;
+    if guard_tail.trim() != "]" {
+        return None;
+    }
+
+    let (helper_path, args) = parse_shell_quoted_word(then_invocation.trim())?;
+    if helper_path != guard_path {
+        return None;
+    }
+    if Path::new(&helper_path).file_name().and_then(|n| n.to_str()) != Some(HELPER_NAME) {
+        return None;
+    }
+
+    let (adapter_id, event_arg) = parse_two_args(args)?;
+    Some(ParsedCopetCommand {
+        helper_path,
+        adapter_id,
+        event_arg,
+    })
+}
+
+fn parse_windows_cmd_copet_hook_command(command: &str) -> Option<ParsedCopetCommand> {
+    let rest = command.strip_prefix("if exist ")?;
+    let (guard_path, after_guard) = parse_cmd_quoted_word(rest.trim_start())?;
+    let after_open = after_guard.trim_start().strip_prefix('(')?;
+    let (invocation, _after_close) = after_open.split_once(") else (")?;
+    let (helper_path, args) = parse_cmd_quoted_word(invocation.trim())?;
+    if helper_path != guard_path {
+        return None;
+    }
+    if Path::new(&helper_path).file_name().and_then(|n| n.to_str()) != Some(HELPER_CMD_NAME) {
+        return None;
+    }
+
+    let (adapter_id, event_arg) = parse_two_args(args)?;
+    Some(ParsedCopetCommand {
+        helper_path,
+        adapter_id,
+        event_arg,
+    })
+}
+
+fn parse_powershell_copet_hook_command(command: &str) -> Option<ParsedCopetCommand> {
+    let rest = command.strip_prefix("if (Test-Path -LiteralPath ")?;
+    let (guard_path, after_guard) = parse_ps1_quoted_word(rest.trim_start())?;
+    let after_open = after_guard.trim_start().strip_prefix(") { & ")?;
+    let (invocation, _after_close) = after_open.split_once(" } else {")?;
+    let (helper_path, args) = parse_ps1_quoted_word(invocation.trim())?;
+    if helper_path != guard_path {
+        return None;
+    }
+    if Path::new(&helper_path).file_name().and_then(|n| n.to_str()) != Some(HELPER_PS1_NAME) {
+        return None;
+    }
+
+    let (adapter_id, event_arg) = parse_two_args(args)?;
+    Some(ParsedCopetCommand {
+        helper_path,
+        adapter_id,
+        event_arg,
+    })
+}
+
+fn parse_two_args(args: &str) -> Option<(String, String)> {
+    let mut parts = args.split_whitespace();
+    let adapter_id = parts.next()?.to_string();
+    let event_arg = parts.next()?.to_string();
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((adapter_id, event_arg))
+}
+
+fn split_once_unquoted<'a>(input: &'a str, delimiter: &str) -> Option<(&'a str, &'a str)> {
+    let mut in_single_quote = false;
+    let mut escaped_outside_quote = false;
+
+    for (index, ch) in input.char_indices() {
+        if escaped_outside_quote {
+            escaped_outside_quote = false;
+            continue;
+        }
+        if !in_single_quote && ch == '\\' {
+            escaped_outside_quote = true;
+            continue;
+        }
+        if ch == '\'' {
+            in_single_quote = !in_single_quote;
+            continue;
+        }
+        if !in_single_quote && input[index..].starts_with(delimiter) {
+            return Some((&input[..index], &input[index + delimiter.len()..]));
+        }
+    }
+
+    None
+}
+
+fn parse_shell_quoted_word(input: &str) -> Option<(String, &str)> {
+    if !input.starts_with('\'') {
+        return None;
+    }
+
+    let mut value = String::new();
+    let mut in_single_quote = false;
+    let mut index = 0;
+    let mut parsed_any = false;
+
+    while index < input.len() {
+        let rest = &input[index..];
+        if in_single_quote {
+            if rest.starts_with('\'') {
+                in_single_quote = false;
+                index += 1;
+                continue;
+            }
+
+            let ch = rest.chars().next()?;
+            value.push(ch);
+            parsed_any = true;
+            index += ch.len_utf8();
+            continue;
+        }
+
+        if rest.starts_with('\'') {
+            in_single_quote = true;
+            index += 1;
+            continue;
+        }
+        if rest.starts_with("\\'") {
+            value.push('\'');
+            parsed_any = true;
+            index += 2;
+            continue;
+        }
+
+        let ch = rest.chars().next()?;
+        if ch.is_whitespace() && parsed_any {
+            return Some((value, &input[index..]));
+        }
+        return None;
+    }
+
+    if !in_single_quote && parsed_any {
+        Some((value, ""))
+    } else {
+        None
+    }
+}
+
+fn parse_cmd_quoted_word(input: &str) -> Option<(String, &str)> {
+    let rest = input.strip_prefix('"')?;
+    let mut value = String::new();
+    let mut chars = rest.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        if ch == '"' {
+            if chars.peek().is_some_and(|(_, next)| *next == '"') {
+                let _ = chars.next();
+                value.push('"');
+                continue;
+            }
+            return Some((value, &rest[idx + 1..]));
+        }
+        value.push(ch);
+    }
+    None
+}
+
+fn parse_ps1_quoted_word(input: &str) -> Option<(String, &str)> {
+    let rest = input.strip_prefix('\'')?;
+    let mut value = String::new();
+    let mut chars = rest.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        if ch == '\'' {
+            if chars.peek().is_some_and(|(_, next)| *next == '\'') {
+                let _ = chars.next();
+                value.push('\'');
+                continue;
+            }
+            return Some((value, &rest[idx + 1..]));
+        }
+        value.push(ch);
+    }
+    None
+}
+
+pub(crate) fn platform_hook_command(
+    manager: &AgentManager,
+    adapter_id: &str,
+    cli_event: &str,
+) -> String {
+    #[cfg(windows)]
+    {
+        windows_cmd_hook_command(adapter_id, &manager.helper_cmd_path(), cli_event)
+    }
+    #[cfg(not(windows))]
+    {
+        unix_hook_command(adapter_id, &manager.helper_path(), cli_event)
+    }
+}
+
+pub(crate) fn unix_hook_command(adapter_id: &str, helper_path: &Path, cli_event: &str) -> String {
     let path = shell_quote(&helper_path.to_string_lossy());
-    let fallback_output = hook_default_output(adapter_id, kind);
+    let fallback_output = crate::hook_runner::default_stdout_for(adapter_id, cli_event);
     if fallback_output == "{}" {
-        format!("if [ -f {path} ]; then {path} {adapter_id} {kind}; else echo \"{{}}\"; fi")
+        format!("if [ -f {path} ]; then {path} {adapter_id} {cli_event}; else echo \"{{}}\"; fi")
     } else {
         let fallback = shell_quote(fallback_output);
         format!(
-            "if [ -f {path} ]; then {path} {adapter_id} {kind}; else printf '%s\\n' {fallback}; fi"
+            "if [ -f {path} ]; then {path} {adapter_id} {cli_event}; else printf '%s\\n' {fallback}; fi"
         )
     }
 }
 
-fn hook_default_output(adapter_id: &str, kind: &str) -> &'static str {
-    if adapter_id == "antigravity" && matches!(kind, "tool.before" | "session.stop") {
-        r#"{"decision":"allow"}"#
-    } else if adapter_id == "cursor" && kind == "user.prompt" {
-        r#"{"continue":true}"#
-    } else {
-        "{}"
-    }
+pub(crate) fn windows_cmd_hook_command(
+    adapter_id: &str,
+    helper_cmd_path: &Path,
+    cli_event: &str,
+) -> String {
+    let path = helper_cmd_path.to_string_lossy().replace('"', "\"\"");
+    let fallback_output = crate::hook_runner::default_stdout_for(adapter_id, cli_event);
+    format!(
+        "if exist \"{path}\" (\"{path}\" {adapter_id} {cli_event}) else (echo {fallback_output})"
+    )
 }
 
-fn helper_script() -> &'static str {
-    r#"#!/bin/sh
-# copet-managed-hook
-agent="${1:-unknown}"
-kind="${2:-unknown}"
-input="$(cat)"
-compact_input="$(printf '%s' "$input" | tr '\n\r' '  ')"
-json_escape() {
-  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+pub(crate) fn powershell_hook_command(
+    adapter_id: &str,
+    helper_ps1_path: &Path,
+    cli_event: &str,
+) -> String {
+    let path = ps1_quote(&helper_ps1_path.to_string_lossy());
+    let fallback_output = ps1_quote(crate::hook_runner::default_stdout_for(
+        adapter_id, cli_event,
+    ));
+    format!(
+        "if (Test-Path -LiteralPath {path}) {{ & {path} {adapter_id} {cli_event} }} else {{ Write-Output {fallback_output} }}"
+    )
 }
-json_string_field() {
-  key="$1"
-  printf '%s' "$compact_input" | sed -n 's/.*"'"$key"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1
-}
-json_string_field_after_key() {
-  marker="$1"
-  key="$2"
-  printf '%s' "$compact_input" | sed -n 's/.*"'"$marker"'"[[:space:]]*:[[:space:]]*{.*"'"$key"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1
-}
-hook_output() {
-  if [ "$agent" = "antigravity" ]; then
-    case "$kind" in
-      tool.before|session.stop)
-        printf '{"decision":"allow"}\n'
-        return
-        ;;
-    esac
-  fi
-  if [ "$agent" = "cursor" ] && [ "$kind" = "user.prompt" ]; then
-    printf '{"continue":true}\n'
-    return
-  fi
-  printf '{}\n'
-}
-if [ "$agent" = "claude-code" ] && printf '%s' "$compact_input" | grep -q '"cursor_version"[[:space:]]*:'; then
-  hook_output
+
+fn helper_sh_script(hook_binary: &Path) -> String {
+    let quoted_bin = shell_quote(&hook_binary.to_string_lossy());
+    format!(
+        r#"#!/bin/sh
+# {COPET_MARKER}
+agent="${{1:-unknown}}"
+event="${{2:-unknown}}"
+copet_bin={quoted_bin}
+if [ -x "$copet_bin" ] && "$copet_bin" hook "$agent" "$event"; then
   exit 0
 fi
-tool="$(json_string_field tool_name)"
-if [ -z "$tool" ]; then
-  tool="$(json_string_field tool)"
+if [ "$agent" = "antigravity" ]; then
+  case "$event" in
+    PreToolUse|Stop|tool.before|session.stop)
+      printf '{{"decision":"allow"}}\n'
+      exit 0
+      ;;
+  esac
 fi
-if [ -z "$tool" ]; then
-  tool="$(json_string_field toolName)"
+if [ "$agent" = "grok" ]; then
+  case "$event" in
+    PreToolUse|pre_tool_use|tool.before)
+      printf '{{"decision":"allow"}}\n'
+      exit 0
+      ;;
+  esac
 fi
-if [ -z "$tool" ]; then
-  tool="$(json_string_field_after_key toolCall name)"
+if [ "$agent" = "cursor" ]; then
+  case "$event" in
+    beforeSubmitPrompt|user.prompt)
+      printf '{{"continue":true}}\n'
+      exit 0
+      ;;
+  esac
 fi
-tool_input=""
-for field in file_path:file_path filePath:filePath file:file path:path command:command CommandLine:command pattern:pattern url:url description:description subject:subject prompt:subject message:subject error:subject initialPrompt:subject AbsolutePath:filePath TargetFile:filePath DirectoryPath:path SearchDirectory:path SearchPath:path Cwd:path Query:pattern query:pattern Pattern:pattern Url:url Description:description Instruction:subject Prompt:subject Input:subject Message:subject Reason:subject Action:subject Target:subject ImageName:subject; do
-  source_key="${field%%:*}"
-  output_key="${field#*:}"
-  value="$(json_string_field "$source_key")"
-  if [ -z "$value" ]; then
-    value="$(json_string_field_after_key tool_input "$source_key")"
-  fi
-  if [ -z "$value" ]; then
-    value="$(json_string_field_after_key toolInput "$source_key")"
-  fi
-  if [ -n "$value" ]; then
-    escaped_value="$(json_escape "$value")"
-    tool_input=",\"toolInput\":{\"$output_key\":\"$escaped_value\"}"
-    break
-  fi
-done
-runtime="${COPET_RUNTIME_DIR:-$HOME/.copet/runtime}"
-endpoint="$(cat "$runtime/event-endpoint" 2>/dev/null)" || { hook_output ; exit 0; }
-token="$(cat "$runtime/event-token" 2>/dev/null)" || { hook_output ; exit 0; }
-[ -n "$endpoint" ] && [ -n "$token" ] || { hook_output ; exit 0; }
-tool_field=""
-if [ -n "$tool" ]; then
-  escaped_tool="$(json_escape "$tool")"
-  tool_field=",\"tool\":\"$escaped_tool\""
-fi
-payload="$(printf '{"agent":"%s","kind":"%s"%s%s}' "$(json_escape "$agent")" "$(json_escape "$kind")" "$tool_field" "$tool_input")"
-curl -fsS --noproxy '*' --max-time 0.8 -H "Authorization: Bearer $token" -H "Content-Type: application/json" -d "$payload" "$endpoint" >/dev/null 2>&1 || true
-hook_output
+printf '{{}}\n'
 exit 0
 "#
+    )
+}
+
+fn helper_cmd_script(hook_binary: &Path) -> String {
+    let escaped_bin = hook_binary.to_string_lossy().replace('"', "\"\"");
+    format!(
+        "@echo off\r\n\
+REM {COPET_MARKER}\r\n\
+set \"AGENT=%~1\"\r\n\
+set \"EVENT=%~2\"\r\n\
+set \"COPET_BIN={escaped_bin}\"\r\n\
+if exist \"%COPET_BIN%\" (\r\n\
+  \"%COPET_BIN%\" hook \"%AGENT%\" \"%EVENT%\"\r\n\
+  if not errorlevel 1 exit /b 0\r\n\
+)\r\n\
+if /I \"%AGENT%\"==\"antigravity\" (\r\n\
+  if /I \"%EVENT%\"==\"PreToolUse\" (\r\n\
+    echo {{\"decision\":\"allow\"}}\r\n\
+    exit /b 0\r\n\
+  )\r\n\
+  if /I \"%EVENT%\"==\"Stop\" (\r\n\
+    echo {{\"decision\":\"allow\"}}\r\n\
+    exit /b 0\r\n\
+  )\r\n\
+)\r\n\
+if /I \"%AGENT%\"==\"grok\" (\r\n\
+  if /I \"%EVENT%\"==\"PreToolUse\" (\r\n\
+    echo {{\"decision\":\"allow\"}}\r\n\
+    exit /b 0\r\n\
+  )\r\n\
+)\r\n\
+if /I \"%AGENT%\"==\"cursor\" (\r\n\
+  if /I \"%EVENT%\"==\"beforeSubmitPrompt\" (\r\n\
+    echo {{\"continue\":true}}\r\n\
+    exit /b 0\r\n\
+  )\r\n\
+)\r\n\
+echo {{}}\r\n\
+exit /b 0\r\n"
+    )
+}
+
+fn helper_ps1_script(hook_binary: &Path) -> String {
+    let quoted_bin = ps1_quote(&hook_binary.to_string_lossy());
+    format!(
+        r#"# {COPET_MARKER}
+param(
+  [string]$Agent = "unknown",
+  [string]$Event = "unknown"
+)
+$CopetBin = {quoted_bin}
+if (Test-Path -LiteralPath $CopetBin) {{
+  & $CopetBin hook $Agent $Event
+  if ($LASTEXITCODE -eq 0) {{ exit 0 }}
+}}
+if ($Agent -eq "antigravity" -and ($Event -eq "PreToolUse" -or $Event -eq "Stop")) {{
+  [Console]::Out.WriteLine('{{"decision":"allow"}}')
+  exit 0
+}}
+if ($Agent -eq "grok" -and $Event -eq "PreToolUse") {{
+  [Console]::Out.WriteLine('{{"decision":"allow"}}')
+  exit 0
+}}
+if ($Agent -eq "cursor" -and $Event -eq "beforeSubmitPrompt") {{
+  [Console]::Out.WriteLine('{{"continue":true}}')
+  exit 0
+}}
+[Console]::Out.WriteLine('{{}}')
+exit 0
+"#
+    )
 }
 
 pub(crate) fn read_json_object_optional(path: &Path) -> Result<Option<Value>, AdapterError> {
@@ -691,6 +1229,10 @@ fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+fn ps1_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
 fn executable_candidates(name: &str) -> Vec<String> {
     #[cfg(windows)]
     {
@@ -726,6 +1268,7 @@ fn executable_search_paths_with_defaults(home: &Path, mut paths: Vec<PathBuf>) -
 fn common_executable_search_paths(home: &Path) -> Vec<PathBuf> {
     vec![
         home.join(".local/bin"),
+        home.join(".grok/bin"),
         home.join(".cargo/bin"),
         home.join(".opencode/bin"),
         home.join(".npm/bin"),
@@ -743,6 +1286,46 @@ fn common_executable_search_paths(home: &Path) -> Vec<PathBuf> {
         PathBuf::from("/bin"),
         PathBuf::from("/opt/local/bin"),
     ]
+}
+
+fn default_system_app_search_roots(home: &Path) -> Vec<PathBuf> {
+    let mut roots = vec![home.join("Applications")];
+
+    #[cfg(target_os = "macos")]
+    {
+        roots.insert(0, PathBuf::from("/Applications"));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        for var in ["LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"] {
+            if let Some(dir) = env::var_os(var).filter(|v| !v.is_empty()) {
+                let path = PathBuf::from(dir);
+                if !roots.contains(&path) {
+                    roots.push(path);
+                }
+            }
+        }
+        let fallback_local = home.join("AppData").join("Local");
+        if !roots.contains(&fallback_local) {
+            roots.push(fallback_local);
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        roots.push(PathBuf::from("/opt"));
+    }
+
+    roots
+}
+
+fn desktop_candidate_exists(path: &Path) -> bool {
+    if path.extension().and_then(|ext| ext.to_str()) == Some("app") {
+        path.is_dir()
+    } else {
+        path.is_file()
+    }
 }
 
 fn is_executable_file(path: &Path) -> bool {

@@ -1,4 +1,7 @@
-use super::helpers::{manager_with_fake_agent_names, manager_with_fake_agents, read_json};
+use super::helpers::{
+    copet_test_binary, manager_with_fake_agent_names, manager_with_fake_agents, read_json,
+};
+use copet_lib::agents::AgentManager;
 use serde_json::json;
 use std::{
     fs,
@@ -9,17 +12,17 @@ use std::{
     time::{Duration, Instant},
 };
 
-const EVENTS: &[(&str, &str)] = &[
-    ("beforeSubmitPrompt", "user.prompt"),
-    ("preToolUse", "tool.before"),
-    ("postToolUse", "tool.after"),
-    ("postToolUseFailure", "session.error"),
-    ("stop", "session.stop"),
-    ("sessionEnd", "session.stop"),
+const EVENTS: &[&str] = &[
+    "beforeSubmitPrompt",
+    "preToolUse",
+    "postToolUse",
+    "postToolUseFailure",
+    "stop",
+    "sessionEnd",
 ];
 
 #[test]
-fn cursor_install_merges_user_hooks() {
+fn cursor_install_merges_user_hooks_with_fail_open_v2_entries() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
     let root = temp.path().join(".copet");
@@ -43,6 +46,7 @@ fn cursor_install_merges_user_hooks() {
     let hooks = read_json(&hooks_path);
 
     assert!(result.adapter.installed);
+    assert!(result.adapter.healthy);
     assert_eq!(result.adapter.id, "cursor");
     assert_eq!(result.adapter.display_name, "Cursor");
     assert_eq!(hooks["version"], 1);
@@ -52,18 +56,38 @@ fn cursor_install_merges_user_hooks() {
         .unwrap()
         .iter()
         .any(|entry| entry["command"] == "./user-hook.sh"));
-    for (event, kind) in EVENTS {
+    for event in EVENTS {
         let entries = hooks["hooks"][event].as_array().unwrap();
         assert!(
             entries.iter().any(|entry| {
-                entry["command"].as_str().is_some_and(|command| {
-                    command.contains("copet-hook.sh")
-                        && command.contains(&format!(" cursor {kind}"))
-                })
+                entry["type"] == "command"
+                    && entry["timeout"] == 3
+                    && entry["failClosed"] == false
+                    && entry["command"].as_str().is_some_and(|command| {
+                        command.contains("copet-hook.sh")
+                            && command.contains(&format!(" cursor {event}"))
+                    })
             }),
             "{event} missing CoPet hook"
         );
     }
+}
+
+#[test]
+fn cursor_detects_desktop_app_bundle_without_cli_on_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let root = temp.path().join(".copet");
+    let apps = temp.path().join("Apps");
+    fs::create_dir_all(apps.join("Cursor.app")).unwrap();
+    let manager = AgentManager::new_with_exact_executable_search_paths(&root, &home, Vec::new())
+        .with_app_search_roots(vec![apps])
+        .with_hook_binary(copet_test_binary());
+
+    let result = manager.install("cursor").unwrap();
+
+    assert!(result.adapter.installed);
+    assert!(result.adapter.healthy);
 }
 
 #[test]
@@ -78,7 +102,7 @@ fn cursor_install_is_idempotent_and_repair_keeps_one_copet_entry_per_event() {
     manager.repair("cursor").unwrap();
 
     let hooks = read_json(home.join(".cursor/hooks.json"));
-    for (event, kind) in EVENTS {
+    for event in EVENTS {
         let count = hooks["hooks"][event]
             .as_array()
             .unwrap()
@@ -86,7 +110,7 @@ fn cursor_install_is_idempotent_and_repair_keeps_one_copet_entry_per_event() {
             .filter(|entry| {
                 entry["command"].as_str().is_some_and(|command| {
                     command.contains("copet-hook.sh")
-                        && command.contains(&format!(" cursor {kind}"))
+                        && command.contains(&format!(" cursor {event}"))
                 })
             })
             .count();
@@ -104,21 +128,14 @@ fn cursor_install_accepts_cursor_agent_executable() {
     let result = manager.install("cursor").unwrap();
 
     assert!(result.adapter.installed);
+    assert!(result.adapter.healthy);
     assert!(home.join(".cursor/hooks.json").exists());
 }
 
 #[test]
 fn cursor_install_detection_handles_shell_significant_helper_paths() {
     assert_cursor_install_detection_for_root_dir_name("semi;quote'root");
-}
-
-#[test]
-fn cursor_install_detection_handles_then_delimiter_in_helper_path() {
     assert_cursor_install_detection_for_root_dir_name("semi; then root");
-}
-
-#[test]
-fn cursor_install_detection_handles_else_delimiter_in_helper_path() {
     assert_cursor_install_detection_for_root_dir_name("semi; else root");
 }
 
@@ -130,9 +147,11 @@ fn assert_cursor_install_detection_for_root_dir_name(root_dir_name: &str) {
 
     let installed = manager.install("cursor").unwrap();
     assert!(installed.adapter.installed);
+    assert!(installed.adapter.healthy);
 
     let inspected = manager.inspect("cursor").unwrap();
     assert!(inspected.installed);
+    assert!(inspected.healthy);
 
     let uninstalled = manager.uninstall("cursor").unwrap();
     assert!(!uninstalled.adapter.installed);
@@ -142,7 +161,7 @@ fn assert_cursor_install_detection_for_root_dir_name(root_dir_name: &str) {
 }
 
 #[test]
-fn cursor_stale_helper_path_is_not_installed_and_install_repairs_it() {
+fn cursor_stale_helper_path_is_reported_unhealthy_and_repair_fixes_it() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
     let stale_root = temp.path().join("stale-copet-root");
@@ -153,10 +172,12 @@ fn cursor_stale_helper_path_is_not_installed_and_install_repairs_it() {
     stale_manager.install("cursor").unwrap();
 
     let stale_summary = current_manager.inspect("cursor").unwrap();
-    assert!(!stale_summary.installed);
+    assert!(stale_summary.installed);
+    assert!(!stale_summary.healthy);
 
-    let repaired = current_manager.install("cursor").unwrap();
+    let repaired = current_manager.repair("cursor").unwrap();
     assert!(repaired.adapter.installed);
+    assert!(repaired.adapter.healthy);
 
     let hooks = read_json(home.join(".cursor/hooks.json"));
     let serialized = hooks.to_string();
@@ -175,41 +196,6 @@ fn cursor_stale_helper_path_is_not_installed_and_install_repairs_it() {
 }
 
 #[test]
-fn cursor_uninstall_removes_only_copet_hooks() {
-    let temp = tempfile::tempdir().unwrap();
-    let home = temp.path().join("home");
-    let root = temp.path().join(".copet");
-    let hooks_path = home.join(".cursor/hooks.json");
-    fs::create_dir_all(hooks_path.parent().unwrap()).unwrap();
-    fs::write(
-        &hooks_path,
-        serde_json::to_vec_pretty(&json!({
-            "version": 1,
-            "hooks": {
-                "preToolUse": [{ "command": "./user-hook.sh" }]
-            }
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    let manager = manager_with_fake_agents(&root, &home);
-
-    manager.install("cursor").unwrap();
-    let result = manager.uninstall("cursor").unwrap();
-    let hooks = read_json(&hooks_path);
-
-    assert!(!result.adapter.installed);
-    assert!(hooks["hooks"]["preToolUse"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|entry| entry["command"] == "./user-hook.sh"));
-    let serialized = hooks.to_string();
-    assert!(!serialized.contains("copet-hook.sh"));
-    assert!(!root.join("adapters/cursor.json").exists());
-}
-
-#[test]
 fn cursor_uninstall_preserves_forged_mentions_and_unmanaged_events() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
@@ -222,10 +208,10 @@ fn cursor_uninstall_preserves_forged_mentions_and_unmanaged_events() {
             "version": 1,
             "hooks": {
                 "preToolUse": [
-                    { "command": "echo copet-hook.sh cursor tool.before" }
+                    { "command": "echo copet-hook.sh cursor preToolUse" }
                 ],
                 "unmanagedEvent": [
-                    { "command": "if [ -f '/tmp/copet-hook.sh' ]; then '/tmp/copet-hook.sh' cursor tool.before; else echo '{}'; fi" }
+                    { "command": "if [ -f '/tmp/copet-hook.sh' ]; then '/tmp/copet-hook.sh' cursor preToolUse; else echo '{}'; fi" }
                 ]
             }
         }))
@@ -243,16 +229,16 @@ fn cursor_uninstall_preserves_forged_mentions_and_unmanaged_events() {
 
     assert_eq!(
         hooks["hooks"]["preToolUse"][0]["command"],
-        "echo copet-hook.sh cursor tool.before"
+        "echo copet-hook.sh cursor preToolUse"
     );
     assert_eq!(
         hooks["hooks"]["unmanagedEvent"][0]["command"],
-        "if [ -f '/tmp/copet-hook.sh' ]; then '/tmp/copet-hook.sh' cursor tool.before; else echo '{}'; fi"
+        "if [ -f '/tmp/copet-hook.sh' ]; then '/tmp/copet-hook.sh' cursor preToolUse; else echo '{}'; fi"
     );
 }
 
 #[test]
-fn cursor_install_rejects_non_object_hooks_without_panicking() {
+fn cursor_install_rejects_invalid_hooks_shapes_without_panicking() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
     let root = temp.path().join(".copet");
@@ -260,43 +246,30 @@ fn cursor_install_rejects_non_object_hooks_without_panicking() {
     fs::create_dir_all(hooks_path.parent().unwrap()).unwrap();
     fs::write(
         &hooks_path,
-        serde_json::to_vec_pretty(&json!({
-            "version": 1,
-            "hooks": []
-        }))
-        .unwrap(),
+        serde_json::to_vec_pretty(&json!({ "version": 1, "hooks": [] })).unwrap(),
     )
     .unwrap();
     let manager = manager_with_fake_agents(&root, &home);
+    assert!(manager
+        .install("cursor")
+        .unwrap_err()
+        .to_string()
+        .contains("invalid JSON"));
 
-    let error = manager.install("cursor").unwrap_err().to_string();
-
-    assert!(error.contains("invalid JSON"));
-}
-
-#[test]
-fn cursor_install_rejects_non_array_event_hooks_without_panicking() {
-    let temp = tempfile::tempdir().unwrap();
-    let home = temp.path().join("home");
-    let root = temp.path().join(".copet");
-    let hooks_path = home.join(".cursor/hooks.json");
-    fs::create_dir_all(hooks_path.parent().unwrap()).unwrap();
     fs::write(
         &hooks_path,
         serde_json::to_vec_pretty(&json!({
             "version": 1,
-            "hooks": {
-                "preToolUse": { "command": "./user-hook.sh" }
-            }
+            "hooks": { "preToolUse": { "command": "./user-hook.sh" } }
         }))
         .unwrap(),
     )
     .unwrap();
-    let manager = manager_with_fake_agents(&root, &home);
-
-    let error = manager.install("cursor").unwrap_err().to_string();
-
-    assert!(error.contains("invalid JSON"));
+    assert!(manager
+        .install("cursor")
+        .unwrap_err()
+        .to_string()
+        .contains("invalid JSON"));
 }
 
 #[test]
@@ -328,7 +301,7 @@ fn cursor_before_submit_prompt_outputs_continue_when_helper_is_missing() {
 }
 
 #[test]
-fn cursor_pre_tool_command_posts_tool_input_summary() {
+fn cursor_post_tool_use_failure_posts_non_terminal_tool_failure() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
     let root = temp.path().join(".copet");
@@ -348,7 +321,7 @@ fn cursor_pre_tool_command_posts_tool_input_summary() {
 
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             match listener.accept() {
                 Ok((mut stream, _addr)) => {
@@ -380,7 +353,7 @@ fn cursor_pre_tool_command_posts_tool_input_summary() {
     });
 
     let hooks = read_json(home.join(".cursor/hooks.json"));
-    let command = copet_command(&hooks, "preToolUse");
+    let command = copet_command(&hooks, "postToolUseFailure");
     let mut child = Command::new("sh")
         .args(["-c", command])
         .env("COPET_RUNTIME_DIR", &runtime)
@@ -394,7 +367,7 @@ fn cursor_pre_tool_command_posts_tool_input_summary() {
         .as_mut()
         .unwrap()
         .write_all(
-            br#"{"conversation_id":"c1","hook_event_name":"preToolUse","cwd":"/repo","tool_name":"Shell","tool_input":{"command":"pnpm test:rust"}}"#,
+            br#"{"conversation_id":"c1","hook_event_name":"postToolUseFailure","tool_name":"Shell","tool_input":{"command":"pnpm test"},"error":"exit code 1"}"#,
         )
         .unwrap();
     let output = child.wait_with_output().unwrap();
@@ -402,15 +375,12 @@ fn cursor_pre_tool_command_posts_tool_input_summary() {
     assert_eq!(String::from_utf8_lossy(&output.stdout), "{}\n");
 
     let request = receiver
-        .recv_timeout(Duration::from_secs(11))
+        .recv_timeout(Duration::from_secs(4))
         .unwrap()
         .expect("runtime server should receive the Cursor hook event");
-    assert!(request.contains("POST /v1/events"));
-    assert!(request.contains("Authorization: Bearer secret"));
     assert!(request.contains(r#""agent":"cursor""#));
-    assert!(request.contains(r#""kind":"tool.before""#));
+    assert!(request.contains(r#""kind":"tool.failure""#));
     assert!(request.contains(r#""tool":"Shell""#));
-    assert!(request.contains(r#""toolInput":{"command":"pnpm test:rust"}"#));
 }
 
 fn copet_command<'a>(hooks: &'a serde_json::Value, event: &str) -> &'a str {

@@ -6,6 +6,8 @@ use std::{env, ffi::OsString, fs, path::PathBuf, sync::Mutex};
 
 pub static OPENCODE_ENV_LOCK: Mutex<()> = Mutex::new(());
 pub static COPILOT_ENV_LOCK: Mutex<()> = Mutex::new(());
+pub static CODEX_ENV_LOCK: Mutex<()> = Mutex::new(());
+pub static GROK_ENV_LOCK: Mutex<()> = Mutex::new(());
 
 struct EnvRestore {
     key: &'static str,
@@ -16,6 +18,10 @@ impl Drop for EnvRestore {
     fn drop(&mut self) {
         restore_env_var(self.key, self.value.clone());
     }
+}
+
+pub fn copet_test_binary() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_CoPet"))
 }
 
 pub fn read_json(path: impl AsRef<std::path::Path>) -> Value {
@@ -30,7 +36,7 @@ pub fn manager_with_fake_agents(
         root,
         home,
         &[
-            "claude", "codex", "agy", "gemini", "opencode", "copilot", "cursor", "pi",
+            "claude", "codex", "agy", "grok", "opencode", "copilot", "cursor", "pi",
         ],
     )
 }
@@ -55,17 +61,22 @@ pub fn manager_with_fake_agent_names(
         }
     }
     AgentManager::new_with_exact_executable_search_paths(root, home, vec![bin])
+        .with_hook_binary(copet_test_binary())
 }
 
 pub fn with_opencode_config_dir(test: impl FnOnce(&std::path::Path)) {
-    let _guard = OPENCODE_ENV_LOCK.lock().unwrap();
+    let _guard = OPENCODE_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let temp = tempfile::tempdir().unwrap();
     let opencode_config_dir = temp.path().join("opencode-config");
-    let previous = env::var_os("OPENCODE_CONFIG_DIR");
+    let _restore = EnvRestore {
+        key: "OPENCODE_CONFIG_DIR",
+        value: env::var_os("OPENCODE_CONFIG_DIR"),
+    };
 
     env::set_var("OPENCODE_CONFIG_DIR", &opencode_config_dir);
     test(&opencode_config_dir);
-    restore_env_var("OPENCODE_CONFIG_DIR", previous);
 }
 
 pub fn with_copilot_home(test: impl FnOnce(&std::path::Path)) {
@@ -106,6 +117,75 @@ pub fn with_empty_copilot_home(test: impl FnOnce()) {
     };
 
     env::set_var("COPILOT_HOME", "");
+    test();
+}
+
+pub fn with_codex_home(test: impl FnOnce(&std::path::Path)) {
+    let _guard = CODEX_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let temp = tempfile::tempdir().unwrap();
+    let codex_home = temp.path().join("codex-home");
+    let _restore = EnvRestore {
+        key: "CODEX_HOME",
+        value: env::var_os("CODEX_HOME"),
+    };
+
+    env::set_var("CODEX_HOME", &codex_home);
+    test(&codex_home);
+}
+
+pub fn with_cleared_codex_home(test: impl FnOnce()) {
+    let _guard = CODEX_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _restore = EnvRestore {
+        key: "CODEX_HOME",
+        value: env::var_os("CODEX_HOME"),
+    };
+
+    env::remove_var("CODEX_HOME");
+    test();
+}
+
+pub fn with_grok_home(test: impl FnOnce(&std::path::Path)) {
+    let _guard = GROK_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let temp = tempfile::tempdir().unwrap();
+    let grok_home = temp.path().join("grok-home");
+    let _restore = EnvRestore {
+        key: "GROK_HOME",
+        value: env::var_os("GROK_HOME"),
+    };
+
+    env::set_var("GROK_HOME", &grok_home);
+    test(&grok_home);
+}
+
+pub fn with_cleared_grok_home(test: impl FnOnce()) {
+    let _guard = GROK_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _restore = EnvRestore {
+        key: "GROK_HOME",
+        value: env::var_os("GROK_HOME"),
+    };
+
+    env::remove_var("GROK_HOME");
+    test();
+}
+
+pub fn with_empty_grok_home(test: impl FnOnce()) {
+    let _guard = GROK_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _restore = EnvRestore {
+        key: "GROK_HOME",
+        value: env::var_os("GROK_HOME"),
+    };
+
+    env::set_var("GROK_HOME", "");
     test();
 }
 

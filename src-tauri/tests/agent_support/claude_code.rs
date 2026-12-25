@@ -1,4 +1,5 @@
-use super::helpers::manager_with_fake_agents;
+use super::helpers::{copet_test_binary, manager_with_fake_agents, read_json};
+use copet_lib::agents::AgentManager;
 use std::{
     fs,
     io::{Read, Write},
@@ -9,7 +10,7 @@ use std::{
 };
 
 #[test]
-fn claude_install_merges_hooks_and_uninstall_preserves_user_hooks() {
+fn claude_install_merges_async_v2_hooks_and_uninstall_preserves_user_hooks() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
     let root = temp.path().join(".copet");
@@ -22,12 +23,28 @@ fn claude_install_merges_hooks_and_uninstall_preserves_user_hooks() {
     .unwrap();
     let manager = manager_with_fake_agents(&root, &home);
 
-    manager.install("claude-code").unwrap();
-    let installed = fs::read_to_string(&settings).unwrap();
-    assert!(installed.contains("echo user"));
-    assert!(installed.contains("copet-hook.sh"));
-    assert!(installed.contains("claude-code"));
-    assert!(installed.contains("tool.before"));
+    let result = manager.install("claude-code").unwrap();
+    assert!(result.adapter.installed);
+    assert!(result.adapter.healthy);
+
+    let installed = read_json(&settings);
+    let pre_tool_groups = installed["hooks"]["PreToolUse"].as_array().unwrap();
+    assert_eq!(pre_tool_groups[0]["hooks"][0]["command"], "echo user");
+    assert_eq!(pre_tool_groups[1]["hooks"][0]["async"], true);
+    assert!(pre_tool_groups[1]["hooks"][0]
+        .get("statusMessage")
+        .is_none());
+    assert_eq!(
+        installed["hooks"]["Notification"][0]["matcher"],
+        "permission_prompt|elicitation_dialog"
+    );
+    assert!(installed["hooks"]["Interrupt"][0]["hooks"][0]
+        .get("async")
+        .is_none());
+    assert!(installed["hooks"]["PostToolBatch"].is_array());
+    assert!(installed["hooks"]["PostToolUseFailure"].is_array());
+    assert!(installed["hooks"]["StopFailure"].is_array());
+    assert!(installed["hooks"]["Elicitation"].is_array());
     assert!(root.join("adapters/claude-code.json").exists());
     assert!(root.join("backups/claude-code").exists());
 
@@ -36,6 +53,23 @@ fn claude_install_merges_hooks_and_uninstall_preserves_user_hooks() {
     assert!(uninstalled.contains("echo user"));
     assert!(!uninstalled.contains("copet-hook.sh"));
     assert!(!root.join("adapters/claude-code.json").exists());
+}
+
+#[test]
+fn claude_detects_desktop_app_bundle_without_cli_on_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let root = temp.path().join(".copet");
+    let apps = temp.path().join("Apps");
+    fs::create_dir_all(apps.join("Claude.app")).unwrap();
+    let manager = AgentManager::new_with_exact_executable_search_paths(&root, &home, Vec::new())
+        .with_app_search_roots(vec![apps])
+        .with_hook_binary(copet_test_binary());
+
+    let result = manager.install("claude-code").unwrap();
+
+    assert!(result.adapter.installed);
+    assert!(result.adapter.healthy);
 }
 
 #[test]
@@ -62,7 +96,7 @@ fn claude_inspect_ignores_copet_text_outside_hook_commands() {
     fs::create_dir_all(settings.parent().unwrap()).unwrap();
     fs::write(
         &settings,
-        r#"{"notes":"copet-hook.sh claude-code tool.before"}"#,
+        r#"{"notes":"copet-hook.sh claude-code PreToolUse"}"#,
     )
     .unwrap();
     let manager = manager_with_fake_agents(&root, &home);
@@ -73,7 +107,7 @@ fn claude_inspect_ignores_copet_text_outside_hook_commands() {
 }
 
 #[test]
-fn claude_helper_ignores_cursor_compatibility_hook_payloads() {
+fn claude_helper_ignores_cursor_and_grok_compatibility_hook_payloads() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
     let root = temp.path().join(".copet");
@@ -93,7 +127,7 @@ fn claude_helper_ignores_cursor_compatibility_hook_payloads() {
 
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_millis(700);
+        let deadline = Instant::now() + Duration::from_millis(600);
         loop {
             match listener.accept() {
                 Ok((mut stream, _addr)) => {
@@ -121,14 +155,14 @@ fn claude_helper_ignores_cursor_compatibility_hook_payloads() {
         }
     });
 
+    // 1. Cursor compatibility payload (`cursor_version` field)
     let mut child = Command::new(root.join("hooks/copet-hook.sh"))
-        .args(["claude-code", "user.prompt"])
+        .args(["claude-code", "UserPromptSubmit"])
         .env("COPET_RUNTIME_DIR", &runtime)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-
     child
         .stdin
         .as_mut()
@@ -141,9 +175,28 @@ fn claude_helper_ignores_cursor_compatibility_hook_payloads() {
     assert!(output.status.success());
     assert_eq!(String::from_utf8_lossy(&output.stdout), "{}\n");
 
+    // 2. Grok Build externalCompat invocation (`GROK_HOOK_EVENT` env var)
+    let mut grok_child = Command::new(root.join("hooks/copet-hook.sh"))
+        .args(["claude-code", "UserPromptSubmit"])
+        .env("COPET_RUNTIME_DIR", &runtime)
+        .env("GROK_HOOK_EVENT", "UserPromptSubmit")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    grok_child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(br#"{"prompt":"hello from grok"}"#)
+        .unwrap();
+    let grok_output = grok_child.wait_with_output().unwrap();
+    assert!(grok_output.status.success());
+    assert_eq!(String::from_utf8_lossy(&grok_output.stdout), "{}\n");
+
     let request = receiver.recv_timeout(Duration::from_secs(2)).unwrap();
     assert!(
         request.is_none(),
-        "Cursor compatibility payload should not emit a Claude Code event: {request:?}"
+        "Compatibility payloads should not emit duplicate Claude Code events: {request:?}"
     );
 }

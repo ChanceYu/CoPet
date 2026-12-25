@@ -3,6 +3,7 @@ pub mod app_state;
 pub mod commands;
 pub mod config_store;
 pub mod diagnostics;
+pub mod hook_runner;
 pub mod i18n;
 pub mod pet_context_menu;
 pub mod pet_import;
@@ -158,6 +159,18 @@ fn localize_adapter_error(error: AdapterError) -> String {
                 platform,
             } => {
                 format!("{display_name} 钩子暂不支持 {platform}")
+            }
+            AdapterError::UnmanagedOpenCodePlugin(path) => {
+                format!(
+                    "OpenCode 插件目录已存在且不是 CoPet 管理：{}",
+                    path.to_string_lossy()
+                )
+            }
+            AdapterError::UnmanagedOpenCodePluginRemoval(path) => {
+                format!(
+                    "OpenCode 插件目录不是 CoPet 管理，拒绝删除：{}",
+                    path.to_string_lossy()
+                )
             }
             AdapterError::UnmanagedPiExtension(path) => {
                 format!(
@@ -941,18 +954,10 @@ pub fn run_agent_auto_install_once(
     store: &ConfigStore,
     manager: &AgentManager,
 ) -> Result<agents::AutoInstallSummary, config_store::StoreError> {
-    // Agent configs from a previous run still reference the helper script's
-    // path; if ~/.copet/hooks/ was wiped, put the script back so existing
-    // hooks keep firing even when the auto-install gate is already closed.
-    if !manager.helper_path().exists() {
-        if let Err(_error) = manager.ensure_helper() {
-            #[cfg(debug_assertions)]
-            dev_log_app(
-                "agent.helper-restore",
-                serde_json::json!({ "error": _error.to_string() }),
-            );
-        }
-    }
+    // Refresh cross-platform shims, clean up retired Gemini CLI hooks if left
+    // behind by v1, and upgrade any existing CoPet hook configurations that have
+    // drifted or need v1 -> v2 migration (respecting explicit user disables).
+    manager.sync_installed_agents_on_startup();
 
     if store.agent_auto_install_complete()? {
         return Ok(agents::AutoInstallSummary::default());

@@ -1,51 +1,102 @@
 use std::path::{Path, PathBuf};
 
 use super::super::{
-    install_json_hooks, json_config_has_copet_hook, remove_json_hooks, AdapterError, AgentManager,
-    CliAdapter, HookEvent,
+    inspect_json_hooks_status, install_json_hooks, remove_json_hooks, AdapterError, AdapterStatus,
+    AgentManager, CliAdapter, HookEventSpec,
 };
 
 pub(super) static ADAPTER: ClaudeCodeAdapter = ClaudeCodeAdapter;
 
-/// Claude Code 适配器
-///
-/// 该适配器负责与 Claude Code 集成：
-/// - 修改文件: `~/.claude/settings.json`
-/// - 改动内容: 在 `hooks` 字段中插入 CoPet 特定的 JSON 钩子配置。
-///   这些钩子会在 Claude Code 触发特定事件（如 `UserPromptSubmit`, `PreToolUse` 等）时，
-///   通过命令行调用 CoPet 的 hook 命令，从而通知桌面宠物更新状态。
 pub(super) struct ClaudeCodeAdapter;
 
-const EVENTS: &[HookEvent] = &[
-    HookEvent {
+const EVENTS: &[HookEventSpec] = &[
+    HookEventSpec {
         cli_event: "UserPromptSubmit",
         matcher: None,
-        kind: "user.prompt",
+        timeout_sec: 5,
+        async_exec: true,
+        include_windows_command: false,
+        fail_closed: None,
     },
-    HookEvent {
+    HookEventSpec {
         cli_event: "PreToolUse",
         matcher: Some("*"),
-        kind: "tool.before",
+        timeout_sec: 5,
+        async_exec: true,
+        include_windows_command: false,
+        fail_closed: None,
     },
-    HookEvent {
-        cli_event: "PostToolUse",
-        matcher: Some("*"),
-        kind: "tool.after",
-    },
-    HookEvent {
+    HookEventSpec {
         cli_event: "PermissionRequest",
         matcher: Some("*"),
-        kind: "permission.waiting",
+        timeout_sec: 5,
+        async_exec: true,
+        include_windows_command: false,
+        fail_closed: None,
     },
-    HookEvent {
-        cli_event: "Notification",
+    HookEventSpec {
+        cli_event: "PostToolUse",
+        matcher: Some("*"),
+        timeout_sec: 5,
+        async_exec: true,
+        include_windows_command: false,
+        fail_closed: None,
+    },
+    HookEventSpec {
+        cli_event: "PostToolUseFailure",
+        matcher: Some("*"),
+        timeout_sec: 5,
+        async_exec: true,
+        include_windows_command: false,
+        fail_closed: None,
+    },
+    HookEventSpec {
+        cli_event: "PostToolBatch",
         matcher: None,
-        kind: "permission.waiting",
+        timeout_sec: 5,
+        async_exec: true,
+        include_windows_command: false,
+        fail_closed: None,
     },
-    HookEvent {
+    HookEventSpec {
+        cli_event: "Notification",
+        matcher: Some("permission_prompt|elicitation_dialog"),
+        timeout_sec: 5,
+        async_exec: true,
+        include_windows_command: false,
+        fail_closed: None,
+    },
+    HookEventSpec {
+        cli_event: "Elicitation",
+        matcher: None,
+        timeout_sec: 5,
+        async_exec: true,
+        include_windows_command: false,
+        fail_closed: None,
+    },
+    HookEventSpec {
         cli_event: "Stop",
         matcher: None,
-        kind: "session.stop",
+        timeout_sec: 5,
+        async_exec: true,
+        include_windows_command: false,
+        fail_closed: None,
+    },
+    HookEventSpec {
+        cli_event: "StopFailure",
+        matcher: None,
+        timeout_sec: 5,
+        async_exec: true,
+        include_windows_command: false,
+        fail_closed: None,
+    },
+    HookEventSpec {
+        cli_event: "Interrupt",
+        matcher: None,
+        timeout_sec: 3,
+        async_exec: false,
+        include_windows_command: false,
+        fail_closed: None,
     },
 ];
 
@@ -62,12 +113,12 @@ impl CliAdapter for ClaudeCodeAdapter {
         home.join(".claude").join("settings.json")
     }
 
-    fn is_installed(
+    fn inspect_status(
         &self,
-        _manager: &AgentManager,
+        manager: &AgentManager,
         config_path: &Path,
-    ) -> Result<bool, AdapterError> {
-        json_config_has_copet_hook(config_path, self.id())
+    ) -> Result<AdapterStatus, AdapterError> {
+        inspect_json_hooks_status(manager, config_path, self.id(), self.display_name(), EVENTS)
     }
 
     fn install(&self, manager: &AgentManager) -> Result<(), AdapterError> {
@@ -76,7 +127,6 @@ impl CliAdapter for ClaudeCodeAdapter {
             self.id(),
             &self.config_path(manager.home()),
             EVENTS,
-            1,
         )
     }
 
@@ -86,5 +136,15 @@ impl CliAdapter for ClaudeCodeAdapter {
 
     fn executable_names(&self) -> &'static [&'static str] {
         &["claude"]
+    }
+
+    fn desktop_bundle_candidates(&self, _home: &Path, app_roots: &[PathBuf]) -> Vec<PathBuf> {
+        let mut candidates = Vec::new();
+        for root in app_roots {
+            candidates.push(root.join("Claude.app"));
+            candidates.push(root.join("AnthropicClaude").join("Claude.exe"));
+            candidates.push(root.join("Programs").join("Claude").join("Claude.exe"));
+        }
+        candidates
     }
 }

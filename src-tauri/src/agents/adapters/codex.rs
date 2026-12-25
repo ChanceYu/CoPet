@@ -1,50 +1,88 @@
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashSet,
+    env, fs,
+    path::{Path, PathBuf},
+};
 
 use serde::Serialize;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use toml_edit::{value, DocumentMut, Item, Table};
 
 use super::super::{
-    install_json_hooks, json_config_has_copet_hook, remove_json_hooks, write_atomic, AdapterError,
-    AgentManager, CliAdapter, HookEvent,
+    handler_is_copet_owned, inspect_json_hooks_status, install_json_hooks,
+    read_json_object_optional, remove_json_hooks, write_atomic, AdapterError, AdapterStatus,
+    AgentManager, CliAdapter, HookEventSpec,
 };
 
 pub(super) static ADAPTER: CodexCliAdapter = CodexCliAdapter;
 
-/// Codex 适配器
-///
-/// 该适配器负责与 Codex 集成：
-/// - 修改文件: `~/.codex/hooks.json`
-/// - 改动内容: 在该 JSON 文件中管理 `hooks` 列表。
-///   CoPet 会向其中添加自定义钩子，以便在 Codex 执行任务（如提示提交、工具调用前后等）时，
-///   触发 CoPet 的事件上报逻辑。
 pub(super) struct CodexCliAdapter;
 
-const EVENTS: &[HookEvent] = &[
-    HookEvent {
+const EVENTS: &[HookEventSpec] = &[
+    HookEventSpec {
         cli_event: "UserPromptSubmit",
         matcher: None,
-        kind: "user.prompt",
+        timeout_sec: 5,
+        async_exec: true,
+        include_windows_command: true,
+        fail_closed: None,
     },
-    HookEvent {
+    HookEventSpec {
+        cli_event: "PreModelRequest",
+        matcher: None,
+        timeout_sec: 5,
+        async_exec: true,
+        include_windows_command: true,
+        fail_closed: None,
+    },
+    HookEventSpec {
+        cli_event: "PostModelRequest",
+        matcher: None,
+        timeout_sec: 5,
+        async_exec: true,
+        include_windows_command: true,
+        fail_closed: None,
+    },
+    HookEventSpec {
         cli_event: "PreToolUse",
         matcher: Some("*"),
-        kind: "tool.before",
+        timeout_sec: 5,
+        async_exec: true,
+        include_windows_command: true,
+        fail_closed: None,
     },
-    HookEvent {
-        cli_event: "PostToolUse",
-        matcher: Some("*"),
-        kind: "tool.after",
-    },
-    HookEvent {
+    HookEventSpec {
         cli_event: "PermissionRequest",
         matcher: Some("*"),
-        kind: "permission.waiting",
+        timeout_sec: 5,
+        async_exec: true,
+        include_windows_command: true,
+        fail_closed: None,
     },
-    HookEvent {
+    HookEventSpec {
+        cli_event: "PostToolUse",
+        matcher: Some("*"),
+        timeout_sec: 5,
+        async_exec: true,
+        include_windows_command: true,
+        fail_closed: None,
+    },
+    HookEventSpec {
         cli_event: "Stop",
         matcher: None,
-        kind: "session.stop",
+        timeout_sec: 5,
+        async_exec: true,
+        include_windows_command: true,
+        fail_closed: None,
+    },
+    HookEventSpec {
+        cli_event: "Interrupt",
+        matcher: None,
+        timeout_sec: 3,
+        async_exec: true,
+        include_windows_command: true,
+        fail_closed: None,
     },
 ];
 
@@ -58,31 +96,51 @@ impl CliAdapter for CodexCliAdapter {
     }
 
     fn config_path(&self, home: &Path) -> PathBuf {
-        home.join(".codex").join("hooks.json")
+        codex_home(home).join("hooks.json")
     }
 
-    fn is_installed(
+    fn inspect_status(
         &self,
-        _manager: &AgentManager,
+        manager: &AgentManager,
         config_path: &Path,
-    ) -> Result<bool, AdapterError> {
-        json_config_has_copet_hook(config_path, self.id())
+    ) -> Result<AdapterStatus, AdapterError> {
+        let base_status = inspect_json_hooks_status(
+            manager,
+            config_path,
+            self.id(),
+            self.display_name(),
+            EVENTS,
+        )?;
+        if !matches!(base_status, AdapterStatus::Healthy) {
+            return Ok(base_status);
+        }
+
+        inspect_codex_config_toml_status(manager.home(), config_path)
     }
 
     fn install(&self, manager: &AgentManager) -> Result<(), AdapterError> {
         let hooks_path = self.config_path(manager.home());
-        install_json_hooks(manager, self.id(), &hooks_path, EVENTS, 1)?;
-        update_codex_config_toml(manager.home(), |document, config_path| {
-            set_features_hooks_true(document, config_path)?;
-            apply_trusted_hashes(document, &hooks_path, config_path)
+        let previous_keys = collect_copet_state_keys_from_file(&hooks_path);
+        install_json_hooks(manager, self.id(), &hooks_path, EVENTS)?;
+
+        let config_path = codex_config_path(manager.home());
+        manager.backup_file(self.id(), &config_path)?;
+        update_codex_config_toml(manager.home(), |document, toml_path| {
+            remove_specific_trusted_hashes(document, &previous_keys);
+            set_features_hooks_true(document, toml_path)?;
+            apply_trusted_hashes(document, &hooks_path, toml_path)
         })
     }
 
     fn uninstall(&self, manager: &AgentManager) -> Result<(), AdapterError> {
         let hooks_path = self.config_path(manager.home());
+        let previous_keys = collect_copet_state_keys_from_file(&hooks_path);
         remove_json_hooks(manager, self.id(), &hooks_path)?;
-        update_codex_config_toml(manager.home(), |document, _config_path| {
-            remove_copet_trusted_hashes(document, &hooks_path);
+
+        let config_path = codex_config_path(manager.home());
+        manager.backup_file(self.id(), &config_path)?;
+        update_codex_config_toml(manager.home(), |document, _toml_path| {
+            remove_specific_trusted_hashes(document, &previous_keys);
             Ok(())
         })
     }
@@ -90,20 +148,47 @@ impl CliAdapter for CodexCliAdapter {
     fn executable_names(&self) -> &'static [&'static str] {
         &["codex"]
     }
+
+    fn desktop_bundle_candidates(&self, _home: &Path, app_roots: &[PathBuf]) -> Vec<PathBuf> {
+        let mut candidates = Vec::new();
+        for root in app_roots {
+            candidates.push(root.join("Codex.app"));
+            candidates.push(
+                root.join("ChatGPT.app")
+                    .join("Contents/Resources/codex-cli/bin/codex"),
+            );
+            candidates.push(
+                root.join("ChatGPT.app")
+                    .join("Contents/Resources/codex-cli/CodexCLI.app"),
+            );
+            candidates.push(root.join("Programs").join("Codex").join("Codex.exe"));
+            candidates.push(
+                root.join("Programs")
+                    .join("ChatGPT")
+                    .join("resources/codex-cli/bin/codex.exe"),
+            );
+        }
+        candidates
+    }
+}
+
+fn codex_home(home: &Path) -> PathBuf {
+    env::var_os("CODEX_HOME")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".codex"))
 }
 
 fn codex_config_path(home: &Path) -> PathBuf {
-    home.join(".codex").join("config.toml")
+    codex_home(home).join("config.toml")
 }
 
-/// Read ~/.codex/config.toml, let `update` mutate the parsed document,
-/// write atomically only if the serialized output differs.
 fn update_codex_config_toml<F>(home: &Path, update: F) -> Result<(), AdapterError>
 where
     F: FnOnce(&mut DocumentMut, &Path) -> Result<(), AdapterError>,
 {
     let path = codex_config_path(home);
-    let content = match std::fs::read_to_string(&path) {
+    let content = match fs::read_to_string(&path) {
         Ok(content) => content,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(error) => return Err(error.into()),
@@ -123,8 +208,6 @@ where
     Ok(())
 }
 
-/// Set [features].hooks = true, creating the table if needed, and drop the
-/// deprecated `codex_hooks` feature flag if a previous install wrote it.
 fn set_features_hooks_true(
     document: &mut DocumentMut,
     config_path: &Path,
@@ -139,21 +222,16 @@ fn set_features_hooks_true(
     Ok(())
 }
 
-/// Compact description of a single CoPet-owned Codex hook handler.
-/// Mirrors the inputs Codex feeds into command_hook_hash.
 struct CoPetCodexHandler<'a> {
-    event_label: &'a str, // "pre_tool_use" / "user_prompt_submit" / ...
+    event_label: &'a str,
     matcher: Option<&'a str>,
     command: &'a str,
-    timeout_sec: u64, // already .max(1)
+    command_windows: Option<&'a str>,
+    timeout_sec: u64,
+    async_exec: bool,
     status_message: Option<&'a str>,
-    // r#async stays false (CoPet never writes async)
 }
 
-/// Vendored from openai/codex-rs/hooks/src/engine/discovery.rs:538 (NormalizedHookIdentity)
-/// + config/src/hook_config.rs (HookHandlerConfig::Command / MatcherGroup).
-///   Field renames must mirror the source serde tags exactly so the
-///   canonical JSON keys match Codex byte-for-byte.
 #[derive(Serialize)]
 struct NormalizedHookIdentity<'a> {
     event_name: &'a str,
@@ -184,17 +262,35 @@ enum VendoredHookHandlerConfig<'a> {
     },
 }
 
-/// Replicates command_hook_hash → version_for_toml from openai/codex-rs.
 fn compute_trusted_hash(handler: &CoPetCodexHandler) -> Result<String, AdapterError> {
+    let effective_command = if cfg!(windows) {
+        handler.command_windows.unwrap_or(handler.command)
+    } else {
+        handler.command
+    };
+    let normalized_timeout = if handler.event_label == "interrupt" {
+        handler.timeout_sec.clamp(1, 3)
+    } else {
+        handler.timeout_sec.max(1)
+    };
+    let normalized_matcher = if matches!(
+        handler.event_label,
+        "pre_tool_use" | "permission_request" | "post_tool_use"
+    ) {
+        handler.matcher
+    } else {
+        None
+    };
+
     let identity = NormalizedHookIdentity {
         event_name: handler.event_label,
         group: VendoredMatcherGroup {
-            matcher: handler.matcher,
+            matcher: normalized_matcher,
             hooks: [VendoredHookHandlerConfig::Command {
-                command: handler.command,
+                command: effective_command,
                 command_windows: None,
-                timeout_sec: Some(handler.timeout_sec.max(1)),
-                r#async: false,
+                timeout_sec: Some(normalized_timeout),
+                r#async: handler.async_exec,
                 status_message: handler.status_message,
             }],
         },
@@ -214,11 +310,9 @@ fn compute_trusted_hash(handler: &CoPetCodexHandler) -> Result<String, AdapterEr
     Ok(format!("sha256:{hex}"))
 }
 
-/// Vendored from openai/codex-rs/config/src/fingerprint.rs:51.
-/// Recursively sorts object keys; arrays and scalars unchanged.
-fn canonical_json(value: &serde_json::Value) -> serde_json::Value {
+fn canonical_json(value: &Value) -> Value {
     match value {
-        serde_json::Value::Object(map) => {
+        Value::Object(map) => {
             let mut keys: Vec<&String> = map.keys().collect();
             keys.sort();
             let mut sorted = serde_json::Map::new();
@@ -227,61 +321,133 @@ fn canonical_json(value: &serde_json::Value) -> serde_json::Value {
                     sorted.insert(key.clone(), canonical_json(child));
                 }
             }
-            serde_json::Value::Object(sorted)
+            Value::Object(sorted)
         }
-        serde_json::Value::Array(items) => {
-            serde_json::Value::Array(items.iter().map(canonical_json).collect())
-        }
+        Value::Array(items) => Value::Array(items.iter().map(canonical_json).collect()),
         other => other.clone(),
     }
 }
 
-/// Mirrors hook_key from openai/codex-rs/hooks/src/lib.rs:91.
-/// CoPet always writes one group / one handler per event, so indexes are 0:0.
-fn hook_state_key(hooks_file_abs_path: &Path, event_label: &str) -> String {
-    format!("{}:{event_label}:0:0", hooks_file_abs_path.display())
+fn hook_state_key(
+    hooks_file_abs_path: &Path,
+    event_label: &str,
+    group_index: usize,
+    handler_index: usize,
+) -> String {
+    format!(
+        "{}:{event_label}:{group_index}:{handler_index}",
+        hooks_file_abs_path.display()
+    )
 }
 
-/// Codex hook_event_key_label snake-case label for each Codex `cli_event` CoPet uses.
 fn cli_event_to_label(cli_event: &str) -> Option<&'static str> {
     match cli_event {
+        "PreModelRequest" => Some("pre_model_request"),
+        "PostModelRequest" => Some("post_model_request"),
         "PreToolUse" => Some("pre_tool_use"),
         "PermissionRequest" => Some("permission_request"),
         "PostToolUse" => Some("post_tool_use"),
         "PreCompact" => Some("pre_compact"),
         "PostCompact" => Some("post_compact"),
         "SessionStart" => Some("session_start"),
+        "SessionEnd" => Some("session_end"),
         "UserPromptSubmit" => Some("user_prompt_submit"),
+        "SubagentStart" => Some("subagent_start"),
+        "SubagentStop" => Some("subagent_stop"),
         "Stop" => Some("stop"),
-        _ => None, // Notification etc. — Codex doesn't recognize, skip
+        "Interrupt" => Some("interrupt"),
+        _ => None,
     }
 }
 
-/// Read the just-written hooks.json, derive one trust entry per handler,
-/// and merge into `[hooks.state."<key>"].trusted_hash`. Leaves unrelated
-/// state entries intact.
+struct DiscoveredCopetCodexHook {
+    state_key: String,
+    expected_hash: String,
+}
+
+fn discover_copet_codex_hooks(
+    hooks_file_abs_path: &Path,
+) -> Result<Vec<DiscoveredCopetCodexHook>, AdapterError> {
+    let Some(hooks_json) = read_json_object_optional(hooks_file_abs_path)? else {
+        return Ok(Vec::new());
+    };
+    let Some(hooks_table) = hooks_json.get("hooks").and_then(Value::as_object) else {
+        return Ok(Vec::new());
+    };
+
+    let mut discovered = Vec::new();
+    for (cli_event, groups) in hooks_table {
+        let Some(event_label) = cli_event_to_label(cli_event.as_str()) else {
+            continue;
+        };
+        let Some(groups) = groups.as_array() else {
+            continue;
+        };
+        for (group_index, group) in groups.iter().enumerate() {
+            let matcher = group.get("matcher").and_then(Value::as_str);
+            let Some(handlers) = group.get("hooks").and_then(Value::as_array) else {
+                continue;
+            };
+            for (handler_index, handler) in handlers.iter().enumerate() {
+                if !handler_is_copet_owned(handler, "codex") {
+                    continue;
+                }
+                let Some(command) = handler.get("command").and_then(Value::as_str) else {
+                    continue;
+                };
+                let command_windows = handler.get("commandWindows").and_then(Value::as_str);
+                let timeout_sec = handler
+                    .get("timeout")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(600);
+                let async_exec = handler
+                    .get("async")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let status_message = handler.get("statusMessage").and_then(Value::as_str);
+                let descriptor = CoPetCodexHandler {
+                    event_label,
+                    matcher,
+                    command,
+                    command_windows,
+                    timeout_sec,
+                    async_exec,
+                    status_message,
+                };
+                let expected_hash = compute_trusted_hash(&descriptor)?;
+                let state_key =
+                    hook_state_key(hooks_file_abs_path, event_label, group_index, handler_index);
+                discovered.push(DiscoveredCopetCodexHook {
+                    state_key,
+                    expected_hash,
+                });
+            }
+        }
+    }
+
+    Ok(discovered)
+}
+
+fn collect_copet_state_keys_from_file(hooks_file_abs_path: &Path) -> HashSet<String> {
+    discover_copet_codex_hooks(hooks_file_abs_path)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|entry| entry.state_key)
+        .collect()
+}
+
 fn apply_trusted_hashes(
     document: &mut DocumentMut,
     hooks_file_abs_path: &Path,
     config_path: &Path,
 ) -> Result<(), AdapterError> {
-    let hooks_content = std::fs::read(hooks_file_abs_path)?;
-    let hooks_json: serde_json::Value = serde_json::from_slice(&hooks_content)
-        .map_err(|_| AdapterError::InvalidJson(hooks_file_abs_path.to_path_buf()))?;
+    let discovered = discover_copet_codex_hooks(hooks_file_abs_path)?;
 
-    let hooks_table = hooks_json
-        .get("hooks")
-        .and_then(serde_json::Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-
-    // Ensure [hooks] and [hooks.state] tables exist in DocumentMut.
     let hooks_doc_table = document
         .entry("hooks")
         .or_insert_with(|| Item::Table(Table::new()))
         .as_table_mut()
         .ok_or_else(|| AdapterError::InvalidToml(config_path.to_path_buf()))?;
-    // Allow [hooks] to dot into [hooks.state] cleanly.
     hooks_doc_table.set_implicit(true);
 
     let state_table = hooks_doc_table
@@ -290,60 +456,99 @@ fn apply_trusted_hashes(
         .as_table_mut()
         .ok_or_else(|| AdapterError::InvalidToml(config_path.to_path_buf()))?;
 
-    for (cli_event, groups) in hooks_table.iter() {
-        let Some(event_label) = cli_event_to_label(cli_event.as_str()) else {
-            continue;
-        };
-        let Some(groups) = groups.as_array() else {
-            continue;
-        };
-        // Iterate every group/handler CoPet wrote (today: exactly 1 group, 1 handler each).
-        for group in groups.iter() {
-            let matcher = group.get("matcher").and_then(serde_json::Value::as_str);
-            let Some(handlers) = group.get("hooks").and_then(serde_json::Value::as_array) else {
-                continue;
-            };
-            for handler in handlers.iter() {
-                let Some(command) = handler.get("command").and_then(serde_json::Value::as_str)
-                else {
-                    continue;
-                };
-                // Only own hooks CoPet authored (defensive: helper name in command).
-                if !command.contains(crate::agents::HELPER_NAME) {
-                    continue;
-                }
-                let timeout_sec = handler
-                    .get("timeout")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(600);
-                let status_message = handler
-                    .get("statusMessage")
-                    .and_then(serde_json::Value::as_str);
-                let descriptor = CoPetCodexHandler {
-                    event_label,
-                    matcher,
-                    command,
-                    timeout_sec,
-                    status_message,
-                };
-                let key = hook_state_key(hooks_file_abs_path, event_label);
-                let trusted_hash = compute_trusted_hash(&descriptor)?;
-                let entry = state_table
-                    .entry(&key)
-                    .or_insert_with(|| Item::Table(Table::new()))
-                    .as_table_mut()
-                    .ok_or_else(|| AdapterError::InvalidToml(config_path.to_path_buf()))?;
-                entry.insert("trusted_hash", value(trusted_hash));
-            }
+    for item in discovered {
+        let entry = state_table
+            .entry(&item.state_key)
+            .or_insert_with(|| Item::Table(Table::new()))
+            .as_table_mut()
+            .ok_or_else(|| AdapterError::InvalidToml(config_path.to_path_buf()))?;
+        entry.insert("trusted_hash", value(item.expected_hash));
+        if entry.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
+            entry.remove("enabled");
         }
     }
+
     Ok(())
 }
 
-/// Drop every [hooks.state."<key>"] entry whose key starts with our hooks.json
-/// absolute path followed by `:`. Leaves unrelated user-owned state alone.
-fn remove_copet_trusted_hashes(document: &mut DocumentMut, hooks_file_abs_path: &Path) {
-    let prefix = format!("{}:", hooks_file_abs_path.display());
+fn inspect_codex_config_toml_status(
+    home: &Path,
+    hooks_file_abs_path: &Path,
+) -> Result<AdapterStatus, AdapterError> {
+    let config_path = codex_config_path(home);
+    let content = match fs::read_to_string(&config_path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(AdapterStatus::Unhealthy {
+                reason: "Codex config.toml trust hashes are missing".to_string(),
+                user_disabled: false,
+            });
+        }
+        Err(error) => return Err(error.into()),
+    };
+
+    let Ok(document) = content.parse::<DocumentMut>() else {
+        return Ok(AdapterStatus::Unhealthy {
+            reason: "Codex config.toml contains invalid TOML".to_string(),
+            user_disabled: false,
+        });
+    };
+
+    if document
+        .get("features")
+        .and_then(Item::as_table)
+        .and_then(|table| table.get("hooks"))
+        .and_then(Item::as_bool)
+        == Some(false)
+    {
+        return Ok(AdapterStatus::Unhealthy {
+            reason: "Codex hooks feature is disabled in config.toml".to_string(),
+            user_disabled: true,
+        });
+    }
+
+    let Some(state_table) = document
+        .get("hooks")
+        .and_then(Item::as_table)
+        .and_then(|hooks| hooks.get("state"))
+        .and_then(Item::as_table)
+    else {
+        return Ok(AdapterStatus::Unhealthy {
+            reason: "Codex hook trust hashes are missing from config.toml".to_string(),
+            user_disabled: false,
+        });
+    };
+
+    let discovered = discover_copet_codex_hooks(hooks_file_abs_path)?;
+    for item in discovered {
+        let Some(state_entry) = state_table.get(&item.state_key).and_then(Item::as_table) else {
+            return Ok(AdapterStatus::Unhealthy {
+                reason: "Codex hook trust hash is missing in config.toml".to_string(),
+                user_disabled: false,
+            });
+        };
+        if state_entry.get("enabled").and_then(Item::as_bool) == Some(false) {
+            return Ok(AdapterStatus::Unhealthy {
+                reason: "CoPet hook is disabled in Codex config.toml".to_string(),
+                user_disabled: true,
+            });
+        }
+        let actual_hash = state_entry.get("trusted_hash").and_then(Item::as_str);
+        if actual_hash != Some(item.expected_hash.as_str()) {
+            return Ok(AdapterStatus::Unhealthy {
+                reason: "Codex hook trust hash is outdated in config.toml".to_string(),
+                user_disabled: false,
+            });
+        }
+    }
+
+    Ok(AdapterStatus::Healthy)
+}
+
+fn remove_specific_trusted_hashes(document: &mut DocumentMut, keys_to_remove: &HashSet<String>) {
+    if keys_to_remove.is_empty() {
+        return;
+    }
     let Some(hooks_item) = document.get_mut("hooks") else {
         return;
     };
@@ -356,15 +561,9 @@ fn remove_copet_trusted_hashes(document: &mut DocumentMut, hooks_file_abs_path: 
     let Some(state_table) = state_item.as_table_mut() else {
         return;
     };
-    let owned_keys: Vec<String> = state_table
-        .iter()
-        .filter(|(key, _)| key.starts_with(&prefix))
-        .map(|(key, _)| key.to_string())
-        .collect();
-    for key in owned_keys {
-        state_table.remove(&key);
+    for key in keys_to_remove {
+        state_table.remove(key);
     }
-    // If [hooks.state] becomes empty, drop it; if [hooks] becomes empty too, drop it.
     if state_table.is_empty() {
         hooks_table.remove("state");
     }
