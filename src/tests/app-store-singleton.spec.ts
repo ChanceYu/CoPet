@@ -65,6 +65,22 @@ test("dismissed agent message stays dismissed across pet-state events", async ({
   });
 
   await expect(page.getByTestId("pet-agent-message")).toHaveCount(0);
+
+  // A newer message for the same agent reappears and overwrites the prior dismissal record in place.
+  const newerMessage = {
+    agent: "codex",
+    displayName: "Codex",
+    text: "Editing main.rs",
+    updatedAtMs: 2_000,
+  };
+  await harness.emitRuntimeUpdate(page, {
+    currentState: { state: "running" },
+    messages: [newerMessage],
+  });
+  await expect(page.getByTestId("pet-agent-message")).toHaveText("Editing main.rs");
+
+  await page.getByTestId("pet-agent-message").getByRole("button", { name: "Dismiss" }).click();
+  await expect(page.getByTestId("pet-agent-message")).toHaveCount(0);
 });
 
 test("app harness can mock a missing downloads directory", async ({ browser }) => {

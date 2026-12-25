@@ -169,11 +169,22 @@ export function PetWindow() {
       ? sliderScaleLock.startScale
       : fitPetScale;
 
-  const resizeToStack = (anchor: "center" | "resetPosition" = "center") => {
+  const resizeToStack = (
+    anchor: "center" | "resetPosition" = "center",
+    force = false,
+  ) => {
     if (sliderDraggingRef.current || !stackRef.current) {
       return Promise.resolve();
     }
     const nextSize = petWindowStackContentSize(stackRef.current);
+    if (
+      !force &&
+      anchor === "center" &&
+      Math.round(window.innerWidth) === nextSize.width &&
+      Math.round(window.innerHeight) === nextSize.height
+    ) {
+      return Promise.resolve();
+    }
     return anchor === "resetPosition"
       ? resizeCurrentPetWindowToResetPosition(nextSize)
       : resizeCurrentPetWindowFromCenter(nextSize);
@@ -296,6 +307,36 @@ export function PetWindow() {
   }, [openPetContextMenu]);
 
   useEffect(() => {
+    if (startup.hideMessages || typeof ResizeObserver === "undefined") {
+      return;
+    }
+    const stackNode = stackRef.current;
+    if (!stackNode) {
+      return;
+    }
+    let frameId: number | null = null;
+    const observer = new ResizeObserver(() => {
+      if (sliderDraggingRef.current || initialContentResizePendingRef.current) {
+        return;
+      }
+      if (frameId !== null) {
+        window.cancelAnimationFrame(frameId);
+      }
+      frameId = window.requestAnimationFrame(() => {
+        frameId = null;
+        void resizeToStack("center");
+      });
+    });
+    observer.observe(stackNode);
+    return () => {
+      observer.disconnect();
+      if (frameId !== null) {
+        window.cancelAnimationFrame(frameId);
+      }
+    };
+  }, [startup.hideMessages, loadState.status]);
+
+  useEffect(() => {
     return () => {
       if (initialContentResizeReleaseTimerRef.current !== null) {
         window.clearTimeout(initialContentResizeReleaseTimerRef.current);
@@ -346,7 +387,7 @@ export function PetWindow() {
       });
       resizeTimerRef.current = window.setTimeout(() => {
         resizeTimerRef.current = null;
-        void resizeToStack().finally(() => {
+        void resizeToStack("center", true).finally(() => {
           sliderScaleReleaseTimerRef.current = window.setTimeout(() => {
             sliderScaleReleaseTimerRef.current = null;
             setSliderScaleLock(null);
@@ -459,7 +500,7 @@ function AgentMessages({
         <div
           className="pet-agent-message"
           data-testid="pet-agent-message"
-          key={`${message.agent}:${message.updatedAtMs}:${message.text}`}
+          key={message.agent}
         >
           {iconUrl ? (
             <img

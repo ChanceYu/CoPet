@@ -1,4 +1,5 @@
 use std::{
+    sync::{Condvar, Mutex, OnceLock},
     thread,
     time::{Duration, Instant},
 };
@@ -217,15 +218,108 @@ pub fn pet_window_event_needs_z_order_reassertion(label: &str, event: &tauri::Wi
 }
 
 pub fn schedule_pet_window_z_order_reassertions(app: &AppHandle) {
-    for delay_ms in pet_window_reassertion_delays_ms() {
-        let app = app.clone();
-        let delay_ms = *delay_ms;
-        thread::spawn(move || {
-            if delay_ms > 0 {
-                thread::sleep(Duration::from_millis(delay_ms));
+    let scheduler = z_order_reassertion_scheduler();
+    let mut state = scheduler
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    state.generation = state.generation.wrapping_add(1);
+    state.pending_app = Some(app.clone());
+    scheduler.condvar.notify_one();
+}
+
+struct ZOrderReassertionState {
+    generation: u64,
+    pending_app: Option<AppHandle>,
+}
+
+struct ZOrderReassertionScheduler {
+    state: Mutex<ZOrderReassertionState>,
+    condvar: Condvar,
+}
+
+static Z_ORDER_SCHEDULER: OnceLock<ZOrderReassertionScheduler> = OnceLock::new();
+
+fn z_order_reassertion_scheduler() -> &'static ZOrderReassertionScheduler {
+    Z_ORDER_SCHEDULER.get_or_init(|| {
+        let scheduler = ZOrderReassertionScheduler {
+            state: Mutex::new(ZOrderReassertionState {
+                generation: 0,
+                pending_app: None,
+            }),
+            condvar: Condvar::new(),
+        };
+        let _ = thread::Builder::new()
+            .name("copet-z-order-reassert".to_string())
+            .spawn(run_z_order_reassertion_worker);
+        scheduler
+    })
+}
+
+fn compute_incremental_reassertion_waits_ms(delays_ms: &[u64]) -> Vec<u64> {
+    let mut prev = 0_u64;
+    let mut waits = Vec::with_capacity(delays_ms.len());
+    for &delay in delays_ms {
+        waits.push(delay.saturating_sub(prev));
+        prev = delay.max(prev);
+    }
+    waits
+}
+
+fn run_z_order_reassertion_worker() {
+    let Some(scheduler) = Z_ORDER_SCHEDULER.get() else {
+        return;
+    };
+    let incremental_waits =
+        compute_incremental_reassertion_waits_ms(pet_window_reassertion_delays_ms());
+    let mut completed_generation = 0_u64;
+    let mut guard = scheduler
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    loop {
+        while guard.pending_app.is_none() || guard.generation == completed_generation {
+            guard = scheduler
+                .condvar
+                .wait(guard)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+
+        let active_gen = guard.generation;
+        let Some(app) = guard.pending_app.clone() else {
+            completed_generation = active_gen;
+            continue;
+        };
+
+        let mut preempted = false;
+        for &wait_ms in &incremental_waits {
+            if wait_ms > 0 {
+                let (next_guard, _) = scheduler
+                    .condvar
+                    .wait_timeout(guard, Duration::from_millis(wait_ms))
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard = next_guard;
+                if guard.generation != active_gen {
+                    preempted = true;
+                    break;
+                }
             }
-            reassert_pet_window_on_main_thread(app);
-        });
+            drop(guard);
+            reassert_pet_window_on_main_thread(app.clone());
+            guard = scheduler
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.generation != active_gen {
+                preempted = true;
+                break;
+            }
+        }
+
+        if !preempted {
+            completed_generation = active_gen;
+        }
     }
 }
 

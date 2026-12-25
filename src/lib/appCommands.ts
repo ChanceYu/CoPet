@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 
-import { agentMessageKey, appStore } from "./appStore";
+import { appStore } from "./appStore";
 import {
   beginPetWindowSizeCommand,
   finishPetWindowSizeCommand,
@@ -352,10 +352,16 @@ export async function removePet(pet: PetSummary): Promise<CommandResult> {
 }
 
 export function dismissAgentMessage(agentId: string): void {
-  const { agentMessages, dismissedAgentMessageKeys } = appStore.get();
+  const { agentMessages, dismissedMessagesByAgent } = appStore.get();
   const message = agentMessages.find((m) => m.agent === agentId);
   if (!message) return;
-  const next = new Set(dismissedAgentMessageKeys);
-  next.add(agentMessageKey(message));
-  appStore.patch({ dismissedAgentMessageKeys: next });
+  appStore.patch({
+    dismissedMessagesByAgent: {
+      ...dismissedMessagesByAgent,
+      [agentId]: {
+        updatedAtMs: message.updatedAtMs,
+        text: message.text,
+      },
+    },
+  });
 }

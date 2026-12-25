@@ -20,10 +20,13 @@ use serde::{
     Deserialize, Deserializer, Serialize,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fs, io,
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex, OnceLock,
+    },
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -61,6 +64,11 @@ pub struct PetImportResult {
 
 static BUILTIN_PETS_DIR: OnceLock<PathBuf> = OnceLock::new();
 static BUILTIN_SOUNDS_DIR: OnceLock<PathBuf> = OnceLock::new();
+static BUILTIN_PETS_CACHE: OnceLock<Mutex<HashMap<PathBuf, Vec<(String, PetPackage)>>>> =
+    OnceLock::new();
+static BUILTIN_SOUNDS_CACHE: OnceLock<Mutex<HashMap<PathBuf, Vec<(String, SoundPack)>>>> =
+    OnceLock::new();
+static CONFIG_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Set the process-wide built-in pets directory. Called once at startup from `main.rs`
 /// with the Tauri resource path. Subsequent calls are silently ignored.
@@ -148,30 +156,49 @@ impl ConfigStore {
 
     pub fn app_state(&self) -> Result<AppState, StoreError> {
         self.ensure_dirs()?;
-        let mut config = self.load_or_create_config()?;
+        let config = self.load_or_create_config()?;
         let pets = self.list_pets()?;
         let sound_packs = self.list_sound_packs()?;
+        self.build_normalized_app_state(config, pets, sound_packs)
+    }
+
+    fn build_normalized_app_state(
+        &self,
+        mut config: StoredConfig,
+        pets: Vec<PetSummary>,
+        sound_packs: Vec<SoundPackSummary>,
+    ) -> Result<AppState, StoreError> {
         let normalized_pet_window_size = normalize_pet_window_size(config.pet_window_size);
+        let mut dirty = false;
 
         if let Some(resolved_pet_id) = resolve_current_pet_id(&config.current_pet_id, &pets) {
             if resolved_pet_id != config.current_pet_id {
                 config.current_pet_id = resolved_pet_id;
-                self.save_config(&config)?;
+                dirty = true;
             }
         } else {
-            config.current_pet_id = system_pet_id(BUILTIN_PET_ID);
-            self.save_config(&config)?;
+            let fallback_id = system_pet_id(BUILTIN_PET_ID);
+            if config.current_pet_id != fallback_id {
+                config.current_pet_id = fallback_id;
+                dirty = true;
+            }
         }
+
         if let Some(resolved_sound_pack_id) =
             resolve_current_sound_pack_id(&config.current_sound_pack_id, &sound_packs)
         {
             if resolved_sound_pack_id != config.current_sound_pack_id {
                 config.current_sound_pack_id = resolved_sound_pack_id;
-                self.save_config(&config)?;
+                dirty = true;
             }
         }
+
         if config.pet_window_size != normalized_pet_window_size {
             config.pet_window_size = normalized_pet_window_size;
+            dirty = true;
+        }
+
+        if dirty {
             self.save_config(&config)?;
         }
 
@@ -186,8 +213,21 @@ impl ConfigStore {
             pet_window_size: normalized_pet_window_size,
             agent_message_display: config.agent_message_display,
             agent_message_visible: config.agent_message_visible,
-            pet_interactions: config.pet_interactions.clone(),
+            pet_interactions: config.pet_interactions,
         })
+    }
+
+    fn mutate_config_and_build_state(
+        &self,
+        mutate: impl FnOnce(&mut StoredConfig),
+    ) -> Result<AppState, StoreError> {
+        self.ensure_dirs()?;
+        let mut config = self.load_or_create_config()?;
+        mutate(&mut config);
+        self.save_config(&config)?;
+        let pets = self.list_pets()?;
+        let sound_packs = self.list_sound_packs()?;
+        self.build_normalized_app_state(config, pets, sound_packs)
     }
 
     pub fn list_pets(&self) -> Result<Vec<PetSummary>, StoreError> {
@@ -234,7 +274,21 @@ impl ConfigStore {
         let Some(dir) = self.builtin_pets_dir.as_ref() else {
             return Ok(Vec::new());
         };
-        scan_packages_with_storage_ids(dir)
+        let cache = BUILTIN_PETS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(cached) = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(dir)
+            .cloned()
+        {
+            return Ok(cached);
+        }
+        let scanned = scan_packages_with_storage_ids(dir)?;
+        cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(dir.clone(), scanned.clone());
+        Ok(scanned)
     }
 
     fn scan_user_sound_packs(&self) -> Result<Vec<(String, SoundPack)>, StoreError> {
@@ -245,7 +299,21 @@ impl ConfigStore {
         let Some(dir) = self.builtin_sounds_dir.as_ref() else {
             return Ok(Vec::new());
         };
-        Ok(scan_sound_packs_with_storage_ids(dir)?)
+        let cache = BUILTIN_SOUNDS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(cached) = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(dir)
+            .cloned()
+        {
+            return Ok(cached);
+        }
+        let scanned = scan_sound_packs_with_storage_ids(dir)?;
+        cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(dir.clone(), scanned.clone());
+        Ok(scanned)
     }
 
     fn remove_legacy_pet_index(&self) -> Result<(), StoreError> {
@@ -263,7 +331,7 @@ impl ConfigStore {
     }
 
     pub fn select_pet(&self, pet_id: &str) -> Result<AppState, StoreError> {
-        self.app_state()?;
+        self.ensure_dirs()?;
         let pets = self.list_pets()?;
         if !pets.iter().any(|pet| pet.id == pet_id) {
             return Err(StoreError::PetNotFound(pet_id.to_string()));
@@ -272,11 +340,12 @@ impl ConfigStore {
         let mut config = self.load_or_create_config()?;
         config.current_pet_id = pet_id.to_string();
         self.save_config(&config)?;
-        self.app_state()
+        let sound_packs = self.list_sound_packs()?;
+        self.build_normalized_app_state(config, pets, sound_packs)
     }
 
     pub fn select_sound_pack(&self, sound_pack_id: &str) -> Result<AppState, StoreError> {
-        self.app_state()?;
+        self.ensure_dirs()?;
         if parse_runtime_sound_pack_id(sound_pack_id).is_none() {
             return Err(StoreError::SoundPackNotFound(sound_pack_id.to_string()));
         }
@@ -288,61 +357,50 @@ impl ConfigStore {
         let mut config = self.load_or_create_config()?;
         config.current_sound_pack_id = sound_pack_id.to_string();
         self.save_config(&config)?;
-        self.app_state()
+        let pets = self.list_pets()?;
+        self.build_normalized_app_state(config, pets, sound_packs)
     }
 
     pub fn set_onboarding_complete(&self, complete: bool) -> Result<AppState, StoreError> {
-        self.app_state()?;
-        let mut config = self.load_or_create_config()?;
-        config.onboarding_complete = complete;
-        self.save_config(&config)?;
-        self.app_state()
+        self.mutate_config_and_build_state(|config| {
+            config.onboarding_complete = complete;
+        })
     }
 
     pub fn set_pet_window_size(&self, size: PetWindowSize) -> Result<AppState, StoreError> {
-        self.app_state()?;
-        let mut config = self.load_or_create_config()?;
-        config.pet_window_size = normalize_pet_window_size(size);
-        self.save_config(&config)?;
-        self.app_state()
+        self.mutate_config_and_build_state(|config| {
+            config.pet_window_size = normalize_pet_window_size(size);
+        })
     }
 
     pub fn set_locale_preference(
         &self,
         locale_preference: LocalePreference,
     ) -> Result<AppState, StoreError> {
-        self.app_state()?;
-        let mut config = self.load_or_create_config()?;
-        config.locale_preference = locale_preference;
-        self.save_config(&config)?;
-        self.app_state()
+        self.mutate_config_and_build_state(|config| {
+            config.locale_preference = locale_preference;
+        })
     }
 
     pub fn set_agent_message_display(
         &self,
         agent_message_display: AgentMessageDisplay,
     ) -> Result<AppState, StoreError> {
-        self.app_state()?;
-        let mut config = self.load_or_create_config()?;
-        config.agent_message_display = agent_message_display;
-        self.save_config(&config)?;
-        self.app_state()
+        self.mutate_config_and_build_state(|config| {
+            config.agent_message_display = agent_message_display;
+        })
     }
 
     pub fn set_agent_message_visible(&self, visible: bool) -> Result<AppState, StoreError> {
-        self.app_state()?;
-        let mut config = self.load_or_create_config()?;
-        config.agent_message_visible = visible;
-        self.save_config(&config)?;
-        self.app_state()
+        self.mutate_config_and_build_state(|config| {
+            config.agent_message_visible = visible;
+        })
     }
 
     pub fn set_pet_interactions(&self, prefs: PetInteractionPrefs) -> Result<AppState, StoreError> {
-        self.app_state()?;
-        let mut config = self.load_or_create_config()?;
-        config.pet_interactions = prefs;
-        self.save_config(&config)?;
-        self.app_state()
+        self.mutate_config_and_build_state(|config| {
+            config.pet_interactions = prefs;
+        })
     }
 
     pub fn import_codex_pets_from_home(&self) -> Result<PetImportResult, StoreError> {
@@ -597,7 +655,10 @@ impl ConfigStore {
     fn save_config(&self, config: &StoredConfig) -> Result<(), StoreError> {
         fs::create_dir_all(&self.root)?;
         let bytes = serde_json::to_vec_pretty(config)?;
-        fs::write(self.config_path(), bytes)?;
+        let seq = CONFIG_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = self.root.join(format!("config.json.tmp.{seq}"));
+        fs::write(&tmp_path, bytes)?;
+        fs::rename(&tmp_path, self.config_path())?;
         Ok(())
     }
 

@@ -6,6 +6,11 @@ import type {
   PetSummary,
 } from "./appTypes";
 
+export type DismissedMessageRecord = {
+  updatedAtMs: number;
+  text: string;
+};
+
 export type AppStoreSnapshot = {
   loadStatus: "loading" | "ready" | "error";
   loadError: string | null;
@@ -19,7 +24,7 @@ export type AppStoreSnapshot = {
   adaptersLoaded: boolean;
   codexPets: PetSummary[];
 
-  dismissedAgentMessageKeys: Set<string>;
+  dismissedMessagesByAgent: Record<string, DismissedMessageRecord>;
   adapterBusyId: string | null;
   petBusyId: string | null;
   isSelecting: boolean;
@@ -36,7 +41,7 @@ const INITIAL_SNAPSHOT: AppStoreSnapshot = {
   adapters: [],
   adaptersLoaded: false,
   codexPets: [],
-  dismissedAgentMessageKeys: new Set<string>(),
+  dismissedMessagesByAgent: {},
   adapterBusyId: null,
   petBusyId: null,
   isSelecting: false,
@@ -69,6 +74,15 @@ export const appStore = {
   },
 };
 
-export function agentMessageKey(message: AgentMessage): string {
-  return `${message.agent}:${message.updatedAtMs}:${message.text}`;
+export function isAgentMessageDismissed(
+  message: AgentMessage,
+  dismissedByAgent: Record<string, DismissedMessageRecord>,
+): boolean {
+  const dismissed = dismissedByAgent[message.agent];
+  if (!dismissed) return false;
+  return (
+    message.updatedAtMs < dismissed.updatedAtMs ||
+    (message.updatedAtMs === dismissed.updatedAtMs &&
+      message.text === dismissed.text)
+  );
 }

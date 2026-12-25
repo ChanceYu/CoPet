@@ -202,6 +202,10 @@ mod subject {
             pet_window_reassertion_delays_ms(),
             &[0, 120, 360, 900, 1_800, 3_200]
         );
+        assert_eq!(
+            compute_incremental_reassertion_waits_ms(pet_window_reassertion_delays_ms()),
+            vec![0, 120, 240, 540, 900, 1_400]
+        );
     }
 
     #[test]

@@ -3,8 +3,8 @@ import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { useEffect, useMemo, useSyncExternalStore } from "react";
 
 import {
-  agentMessageKey,
   appStore,
+  isAgentMessageDismissed,
   type AppStoreSnapshot,
 } from "../lib/appStore";
 import { shouldApplyIncomingAppState } from "../lib/appStateGuards";
@@ -236,7 +236,7 @@ export function usePetState(): PetStateId {
 
 export function useAgentMessages(): AgentMessage[] {
   const messages = useAppSlice((s) => s.agentMessages);
-  const dismissed = useAppSlice((s) => s.dismissedAgentMessageKeys);
+  const dismissed = useAppSlice((s) => s.dismissedMessagesByAgent);
   const display = useAppSlice((s) => s.appState?.agentMessageDisplay ?? "all");
   const agentMessageVisible = useAppSlice(
     (s) => s.appState?.agentMessageVisible ?? true,
@@ -245,7 +245,7 @@ export function useAgentMessages(): AgentMessage[] {
   return useMemo(() => {
     if (!agentMessageVisible) return [];
     const visible = messages.filter(
-      (m) => !dismissed.has(agentMessageKey(m)),
+      (m) => !isAgentMessageDismissed(m, dismissed),
     );
     if (display !== "latest" || visible.length === 0) return visible;
     return [
