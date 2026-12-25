@@ -1,12 +1,12 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fs, io,
     io::{Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        mpsc, Arc, Condvar, Mutex,
     },
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -15,12 +15,18 @@ use std::{
 use crate::{
     diagnostics::RotatingLog,
     runtime_state::{
-        agent_display_name, classify_tool, normalize_runtime_event, BoundedEventQueue,
-        DerivedPetState, EventStateEngine, RuntimeEvent, TokenBucket, ToolCategory,
+        agent_display_name, classify_tool, normalize_runtime_event, DerivedPetState,
+        EventStateEngine, RuntimeEvent, TokenBucket, ToolCategory,
     },
 };
 
 const MAX_EVENT_BODY_BYTES: usize = 16 * 1024;
+const HTTP_READ_TIMEOUT: Duration = Duration::from_millis(200);
+const HTTP_WORKER_COUNT: usize = 4;
+const HTTP_QUEUE_CAPACITY: usize = 64;
+/// Active agent sessions without any lifecycle events for 30 minutes (for
+/// example, a force-killed terminal tab) are garbage-collected automatically.
+pub const STALE_SESSION_TTL_MS: u64 = 30 * 60 * 1_000;
 
 pub struct RuntimeToken;
 
@@ -55,23 +61,35 @@ pub struct HttpResponse {
 }
 
 pub fn handle_http_request(core: &mut RuntimeCore, request: &[u8], now_ms: u64) -> HttpResponse {
+    let (response, log_entry) = handle_http_request_inner(core, request, now_ms);
+    if let (Some(logger), Some(line)) = (core.logger.as_ref(), log_entry) {
+        let _ = logger.append_line(&line);
+    }
+    response
+}
+
+fn handle_http_request_inner(
+    core: &mut RuntimeCore,
+    request: &[u8],
+    now_ms: u64,
+) -> (HttpResponse, Option<String>) {
     match parse_http_request(request) {
         Ok(request) => {
             if request.method != "POST" || request.path != "/v1/events" {
-                return response(404, r#"{"error":"not_found"}"#);
+                return (response(404, r#"{"error":"not_found"}"#), None);
             }
 
             if request.content_length > MAX_EVENT_BODY_BYTES {
-                return response(413, r#"{"error":"body_too_large"}"#);
+                return (response(413, r#"{"error":"body_too_large"}"#), None);
             }
 
             if request.body.len() < request.content_length {
-                return response(400, r#"{"error":"incomplete_body"}"#);
+                return (response(400, r#"{"error":"incomplete_body"}"#), None);
             }
 
             let event = match serde_json::from_slice::<RuntimeEvent>(&request.body) {
                 Ok(event) => event,
-                Err(_) => return response(400, r#"{"error":"invalid_json"}"#),
+                Err(_) => return (response(400, r#"{"error":"invalid_json"}"#), None),
             };
 
             dev_log_runtime(
@@ -85,22 +103,23 @@ pub fn handle_http_request(core: &mut RuntimeCore, request: &[u8], now_ms: u64) 
                 }),
             );
 
-            match core.handle_event(request.authorization.as_deref(), event, now_ms) {
-                Ok(state) => response_json(202, &state),
-                Err(RuntimeServerError::Unauthorized) => {
-                    response(401, r#"{"error":"unauthorized"}"#)
+            match core.handle_event_deferred_log(request.authorization.as_deref(), event, now_ms) {
+                Ok((state, log_line)) => (response_json(202, &state), log_line),
+                Err((RuntimeServerError::Unauthorized, log_line)) => {
+                    (response(401, r#"{"error":"unauthorized"}"#), log_line)
                 }
-                Err(RuntimeServerError::RateLimited) => {
-                    response(429, r#"{"error":"rate_limited"}"#)
+                Err((RuntimeServerError::RateLimited, log_line)) => {
+                    (response(429, r#"{"error":"rate_limited"}"#), log_line)
                 }
             }
         }
-        Err(status) => response(status, r#"{"error":"bad_request"}"#),
+        Err(status) => (response(status, r#"{"error":"bad_request"}"#), None),
     }
 }
 
 pub struct RuntimeManager {
     core: Arc<Mutex<RuntimeCore>>,
+    condvar: Arc<Condvar>,
     port: u16,
     runtime_dir: std::path::PathBuf,
     shutdown: Arc<AtomicBool>,
@@ -117,7 +136,10 @@ impl RuntimeManager {
         let endpoint = format!("http://127.0.0.1:{port}/v1/events");
         RuntimeToken::write_endpoint(runtime_dir, &endpoint)?;
         let logger = RotatingLog::new(runtime_dir.join("agent-events.log"), 64 * 1024, 3);
-        let core = Arc::new(Mutex::new(RuntimeCore::new(token).with_logger(logger)));
+        let core = Arc::new(Mutex::new(
+            RuntimeCore::new(token).with_logger(logger.clone()),
+        ));
+        let condvar = Arc::new(Condvar::new());
         dev_log_runtime(
             "server.started",
             serde_json::json!({
@@ -126,49 +148,105 @@ impl RuntimeManager {
                 "eventLog": runtime_dir.join("agent-events.log").to_string_lossy(),
             }),
         );
-        let server_core = Arc::clone(&core);
-        let on_state = Arc::new(on_state);
-        let tick_core = Arc::clone(&core);
-        let tick_on_state = Arc::clone(&on_state);
+        let on_state: Arc<dyn Fn(RuntimeUpdate) + Send + Sync> = Arc::new(on_state);
         let shutdown = Arc::new(AtomicBool::new(false));
-        let server_shutdown = Arc::clone(&shutdown);
-        let tick_shutdown = Arc::clone(&shutdown);
 
+        let (tx, rx) = mpsc::sync_channel::<TcpStream>(HTTP_QUEUE_CAPACITY);
+        let shared_rx = Arc::new(Mutex::new(rx));
+
+        for worker_idx in 0..HTTP_WORKER_COUNT {
+            let worker_rx = Arc::clone(&shared_rx);
+            let worker_core = Arc::clone(&core);
+            let worker_condvar = Arc::clone(&condvar);
+            let worker_logger = logger.clone();
+            let worker_on_state = Arc::clone(&on_state);
+            thread::Builder::new()
+                .name(format!("copet-runtime-http-{worker_idx}"))
+                .spawn(move || loop {
+                    let next_stream = {
+                        let guard = worker_rx
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.recv()
+                    };
+                    let Ok(stream) = next_stream else {
+                        break;
+                    };
+                    handle_connection(
+                        stream,
+                        &worker_core,
+                        &worker_condvar,
+                        &worker_logger,
+                        worker_on_state.as_ref(),
+                    );
+                })?;
+        }
+
+        let server_shutdown = Arc::clone(&shutdown);
         thread::Builder::new()
             .name("copet-runtime-event-server".to_string())
             .spawn(move || {
                 for stream in listener.incoming().flatten() {
                     if server_shutdown.load(Ordering::Relaxed) {
-                        // Drop closes the listener and releases the TCP port.
+                        // Dropping `tx` and `listener` closes workers and frees the TCP port.
                         break;
                     }
-                    let core = Arc::clone(&server_core);
-                    let on_state = Arc::clone(&on_state);
-                    handle_connection(stream, core, on_state.as_ref());
+                    let _ = tx.try_send(stream);
                 }
             })?;
 
+        let tick_core = Arc::clone(&core);
+        let tick_condvar = Arc::clone(&condvar);
+        let tick_on_state = Arc::clone(&on_state);
+        let tick_shutdown = Arc::clone(&shutdown);
         thread::Builder::new()
             .name("copet-runtime-state-tick".to_string())
-            .spawn(move || loop {
-                if tick_shutdown.load(Ordering::Relaxed) {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(100));
-                let mut core = tick_core.lock().expect("runtime core poisoned");
-                let previous = core.status().current_state;
-                let next = core.advance_time(now_ms());
-                if next != previous {
-                    let messages = core.status().messages;
-                    tick_on_state(RuntimeUpdate {
-                        current_state: next,
-                        messages,
-                    });
+            .spawn(move || {
+                let mut guard = tick_core.lock().expect("runtime core poisoned");
+                loop {
+                    if tick_shutdown.load(Ordering::Relaxed) {
+                        break;
+                    }
+
+                    let now = now_ms();
+                    let prev_state = guard.current_state();
+                    let prev_msg_len = guard.messages.len();
+                    let next_state = guard.advance_time(now);
+                    let messages_changed = guard.messages.len() != prev_msg_len;
+
+                    if next_state != prev_state || messages_changed {
+                        let update = RuntimeUpdate {
+                            current_state: next_state,
+                            messages: guard.messages.clone(),
+                        };
+                        drop(guard);
+                        tick_on_state(update);
+                        guard = tick_core.lock().expect("runtime core poisoned");
+                        continue;
+                    }
+
+                    match guard.next_wakeup_ms() {
+                        Some(deadline_ms) => {
+                            let wait_ms = deadline_ms.saturating_sub(now_ms());
+                            if wait_ms == 0 {
+                                continue;
+                            }
+                            let (next_guard, _) = tick_condvar
+                                .wait_timeout(guard, Duration::from_millis(wait_ms))
+                                .expect("runtime core poisoned");
+                            guard = next_guard;
+                        }
+                        None => {
+                            // Completely idle and zero active sessions: sleep with 0 CPU wakeups.
+                            guard = tick_condvar.wait(guard).expect("runtime core poisoned");
+                        }
+                    }
                 }
             })?;
 
         Ok(Self {
             core,
+            condvar,
             port,
             runtime_dir: runtime_dir.to_path_buf(),
             shutdown,
@@ -179,20 +257,11 @@ impl RuntimeManager {
         self.port
     }
 
-    /// Signal both worker threads to stop, wake the blocking accept() via a
-    /// self-connect, and clean up the on-disk endpoint and token files.
-    ///
-    /// Safe to call multiple times. Drop calls this automatically, but the
-    /// quit handlers invoke it BEFORE `app.exit(0)` because Tauri 2 on macOS
-    /// does not always reach `std::process::exit` after the tray fires the
-    /// exit event — `NSApplication` can intercept the terminate and leave the
-    /// process alive. Releasing the listener up front guarantees the OS port
-    /// is freed even if the process lingers, so the next launch is not
-    /// blocked by "address already in use".
     pub fn shutdown(&self) {
         if self.shutdown.swap(true, Ordering::Relaxed) {
-            return; // already shut down by a prior call
+            return;
         }
+        self.condvar.notify_all();
         let addr = SocketAddr::from(([127, 0, 0, 1], self.port));
         let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(50));
         let _ = RuntimeToken::invalidate(&self.runtime_dir);
@@ -212,29 +281,35 @@ impl RuntimeManager {
     }
 
     pub fn clear_agent_messages(&self, agent: &str) -> RuntimeUpdate {
-        self.core
+        let update = self
+            .core
             .lock()
             .expect("runtime core poisoned")
-            .clear_agent_messages(agent)
+            .clear_agent_messages(agent);
+        self.condvar.notify_all();
+        update
     }
 }
 
 impl Drop for RuntimeManager {
     fn drop(&mut self) {
-        // Idempotent: if the quit handler already called shutdown(), this is
-        // a no-op. Otherwise the same cleanup path runs here.
         self.shutdown();
     }
 }
 
+#[derive(Debug, Clone)]
+struct SessionActivity {
+    last_seen_ms: u64,
+    prompt_phase: bool,
+    latest_active_text: Option<String>,
+}
+
 pub struct RuntimeCore {
-    token: String,
+    expected_authorization: String,
     engine: EventStateEngine,
-    queue: BoundedEventQueue,
     bucket: TokenBucket,
     messages: Vec<AgentMessage>,
-    active_agents: HashSet<String>,
-    prompt_phase_agents: HashSet<String>,
+    active_sessions: HashMap<String, HashMap<String, SessionActivity>>,
     logger: Option<RotatingLog>,
     accepted_events: u64,
     rejected_events: u64,
@@ -243,13 +318,11 @@ pub struct RuntimeCore {
 impl RuntimeCore {
     pub fn new(token: String) -> Self {
         Self {
-            token,
+            expected_authorization: format!("Bearer {token}"),
             engine: EventStateEngine::new(),
-            queue: BoundedEventQueue::new(50),
             bucket: TokenBucket::new(30, 60),
             messages: Vec::new(),
-            active_agents: HashSet::new(),
-            prompt_phase_agents: HashSet::new(),
+            active_sessions: HashMap::new(),
             logger: None,
             accepted_events: 0,
             rejected_events: 0,
@@ -261,15 +334,61 @@ impl RuntimeCore {
         self
     }
 
+    pub fn current_state(&self) -> DerivedPetState {
+        self.engine.current()
+    }
+
+    pub fn next_wakeup_ms(&self) -> Option<u64> {
+        let state_deadline = self.engine.next_deadline_ms();
+        let session_deadline = self.earliest_session_expiry_ms();
+        match (state_deadline, session_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    fn earliest_session_expiry_ms(&self) -> Option<u64> {
+        self.active_sessions
+            .values()
+            .flat_map(|sessions| sessions.values())
+            .map(|activity| activity.last_seen_ms.saturating_add(STALE_SESSION_TTL_MS))
+            .min()
+    }
+
     pub fn handle_event(
         &mut self,
         authorization: Option<&str>,
         event: RuntimeEvent,
         now_ms: u64,
     ) -> Result<DerivedPetState, RuntimeServerError> {
-        if authorization != Some(format!("Bearer {}", self.token).as_str()) {
+        match self.handle_event_deferred_log(authorization, event, now_ms) {
+            Ok((state, log_line)) => {
+                if let (Some(logger), Some(line)) = (self.logger.as_ref(), log_line) {
+                    let _ = logger.append_line(&line);
+                }
+                Ok(state)
+            }
+            Err((err, log_line)) => {
+                if let (Some(logger), Some(line)) = (self.logger.as_ref(), log_line) {
+                    let _ = logger.append_line(&line);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn handle_event_deferred_log(
+        &mut self,
+        authorization: Option<&str>,
+        event: RuntimeEvent,
+        now_ms: u64,
+    ) -> Result<(DerivedPetState, Option<String>), (RuntimeServerError, Option<String>)> {
+        if authorization != Some(self.expected_authorization.as_str()) {
             self.rejected_events += 1;
-            self.log_event("rejected_unauthorized", &event, now_ms, None, None);
+            let log_line =
+                self.format_log_line("rejected_unauthorized", &event, now_ms, None, None);
             dev_log_runtime(
                 "event.rejected",
                 serde_json::json!({
@@ -280,12 +399,13 @@ impl RuntimeCore {
                     "rejectedEvents": self.rejected_events,
                 }),
             );
-            return Err(RuntimeServerError::Unauthorized);
+            return Err((RuntimeServerError::Unauthorized, log_line));
         }
 
         if !self.bucket.allow(now_ms) {
             self.rejected_events += 1;
-            self.log_event("rejected_rate_limited", &event, now_ms, None, None);
+            let log_line =
+                self.format_log_line("rejected_rate_limited", &event, now_ms, None, None);
             dev_log_runtime(
                 "event.rejected",
                 serde_json::json!({
@@ -296,33 +416,51 @@ impl RuntimeCore {
                     "rejectedEvents": self.rejected_events,
                 }),
             );
-            return Err(RuntimeServerError::RateLimited);
+            return Err((RuntimeServerError::RateLimited, log_line));
         }
+
+        self.evict_stale_sessions(now_ms);
 
         let event = normalize_runtime_event(event);
         let suppress_event = self.should_suppress_event(&event);
+        let has_other_active_sessions = self.has_other_active_sessions(&event);
+
         let message = if suppress_event {
             None
+        } else if (is_session_stop_kind(&event.kind) || event.kind == "turn.interrupt")
+            && has_other_active_sessions
+        {
+            // Another concurrent session for the same agent is still actively
+            // working: restore/keep that active session's status text instead of
+            // prematurely replacing the agent's bubble with "Done." / "Canceled.".
+            self.fallback_message_from_other_sessions(&event, now_ms)
         } else {
             self.message_for_event(&event, now_ms)
         };
+
         if !suppress_event {
             if let Some(message) = message.clone() {
                 self.upsert_message(message);
             }
         }
-        let mut latest = self.engine.current();
-        if suppress_event {
+
+        let latest = if suppress_event {
             self.accepted_events += 1;
+            self.engine.current()
         } else {
-            self.queue.push(event.clone());
-            while let Some(event) = self.queue.pop_front() {
-                latest = self.engine.apply_event(event, now_ms);
-                self.accepted_events += 1;
+            self.record_agent_activity(&event, message.as_ref().map(|m| m.text.as_str()), now_ms);
+            self.accepted_events += 1;
+            if (is_session_stop_kind(&event.kind) || event.kind == "turn.interrupt")
+                && has_other_active_sessions
+            {
+                self.engine.current()
+            } else {
+                self.engine.apply_event(event.clone(), now_ms)
             }
-            self.record_agent_activity(&event);
-        }
-        self.log_event("accepted", &event, now_ms, message.as_ref(), Some(&latest));
+        };
+
+        let log_line =
+            self.format_log_line("accepted", &event, now_ms, message.as_ref(), Some(&latest));
         dev_log_runtime(
             "event.accepted",
             serde_json::json!({
@@ -337,7 +475,7 @@ impl RuntimeCore {
             }),
         );
 
-        Ok(latest)
+        Ok((latest, log_line))
     }
 
     pub fn status(&self) -> RuntimeStatus {
@@ -351,8 +489,7 @@ impl RuntimeCore {
 
     pub fn clear_agent_messages(&mut self, agent: &str) -> RuntimeUpdate {
         self.messages.retain(|message| message.agent != agent);
-        self.active_agents.remove(agent);
-        self.prompt_phase_agents.remove(agent);
+        self.active_sessions.remove(agent);
         RuntimeUpdate {
             current_state: self.engine.current(),
             messages: self.messages.clone(),
@@ -360,33 +497,59 @@ impl RuntimeCore {
     }
 
     pub fn advance_time(&mut self, now_ms: u64) -> DerivedPetState {
+        self.evict_stale_sessions(now_ms);
         self.engine.advance_time(now_ms)
     }
 
-    fn log_event(
+    fn evict_stale_sessions(&mut self, now_ms: u64) {
+        if self.active_sessions.is_empty() {
+            return;
+        }
+
+        let mut fully_expired_agents = Vec::new();
+        self.active_sessions.retain(|agent, sessions| {
+            sessions.retain(|_, activity| {
+                now_ms.saturating_sub(activity.last_seen_ms) < STALE_SESSION_TTL_MS
+            });
+            if sessions.is_empty() {
+                fully_expired_agents.push(agent.clone());
+                false
+            } else {
+                true
+            }
+        });
+
+        if !fully_expired_agents.is_empty() {
+            self.messages.retain(|msg| {
+                !fully_expired_agents
+                    .iter()
+                    .any(|expired| expired == &msg.agent)
+            });
+        }
+    }
+
+    fn format_log_line(
         &self,
         outcome: &str,
         event: &RuntimeEvent,
         now_ms: u64,
         message: Option<&AgentMessage>,
         state: Option<&DerivedPetState>,
-    ) {
-        let Some(logger) = &self.logger else {
-            return;
-        };
-
-        let line = serde_json::json!({
-            "timestampMs": now_ms,
-            "outcome": outcome,
-            "agent": &event.agent,
-            "kind": &event.kind,
-            "tool": &event.tool,
-            "sessionId": &event.session_id,
-            "message": message,
-            "currentState": state,
-        })
-        .to_string();
-        let _ = logger.append_line(&line);
+    ) -> Option<String> {
+        self.logger.as_ref()?;
+        Some(
+            serde_json::json!({
+                "timestampMs": now_ms,
+                "outcome": outcome,
+                "agent": &event.agent,
+                "kind": &event.kind,
+                "tool": &event.tool,
+                "sessionId": &event.session_id,
+                "message": message,
+                "currentState": state,
+            })
+            .to_string(),
+        )
     }
 
     fn upsert_message(&mut self, message: AgentMessage) {
@@ -402,13 +565,25 @@ impl RuntimeCore {
         self.messages.push(message);
     }
 
+    fn session_key(event: &RuntimeEvent) -> &str {
+        event.session_id.as_deref().unwrap_or("")
+    }
+
+    fn is_in_prompt_phase(&self, event: &RuntimeEvent) -> bool {
+        let sid = Self::session_key(event);
+        self.active_sessions
+            .get(&event.agent)
+            .and_then(|sessions| sessions.get(sid).or_else(|| sessions.get("")))
+            .is_some_and(|activity| activity.prompt_phase)
+    }
+
     fn message_for_event(&self, event: &RuntimeEvent, now_ms: u64) -> Option<AgentMessage> {
         if self.should_suppress_event(event) {
             return None;
         }
         if event.kind == "thinking"
             && subject_message("Thinking", event.tool_input.as_ref()).is_none()
-            && self.prompt_phase_agents.contains(&event.agent)
+            && self.is_in_prompt_phase(event)
         {
             return None;
         }
@@ -417,23 +592,93 @@ impl RuntimeCore {
     }
 
     fn should_suppress_event(&self, event: &RuntimeEvent) -> bool {
-        (is_session_stop_kind(&event.kind) || event.kind == "turn.interrupt")
-            && !self.active_agents.contains(&event.agent)
+        if !(is_session_stop_kind(&event.kind) || event.kind == "turn.interrupt") {
+            return false;
+        }
+        let Some(sessions) = self.active_sessions.get(&event.agent) else {
+            return true;
+        };
+        if sessions.is_empty() {
+            return true;
+        }
+        let sid = Self::session_key(event);
+        if sid.is_empty() {
+            return false;
+        }
+        !sessions.contains_key(sid) && !sessions.contains_key("")
     }
 
-    fn record_agent_activity(&mut self, event: &RuntimeEvent) {
-        if event.kind == "user.prompt" {
-            if subject_message("Thinking", event.tool_input.as_ref()).is_some() {
-                self.prompt_phase_agents.insert(event.agent.clone());
-            } else {
-                self.prompt_phase_agents.remove(&event.agent);
-            }
-        } else if event.kind != "thinking" {
-            self.prompt_phase_agents.remove(&event.agent);
+    fn has_other_active_sessions(&self, event: &RuntimeEvent) -> bool {
+        let Some(sessions) = self.active_sessions.get(&event.agent) else {
+            return false;
+        };
+        let sid = Self::session_key(event);
+        if sid.is_empty() {
+            return false;
         }
+        sessions.keys().any(|key| key != sid && !key.is_empty())
+    }
+
+    fn fallback_message_from_other_sessions(
+        &self,
+        event: &RuntimeEvent,
+        now_ms: u64,
+    ) -> Option<AgentMessage> {
+        let sessions = self.active_sessions.get(&event.agent)?;
+        let sid = Self::session_key(event);
+        let text = sessions
+            .iter()
+            .filter(|(key, _)| key.as_str() != sid)
+            .max_by_key(|(_, activity)| activity.last_seen_ms)
+            .and_then(|(_, activity)| activity.latest_active_text.clone())?;
+        Some(AgentMessage {
+            agent: event.agent.clone(),
+            display_name: agent_display_name(&event.agent).to_string(),
+            text,
+            updated_at_ms: now_ms,
+        })
+    }
+
+    fn record_agent_activity(
+        &mut self,
+        event: &RuntimeEvent,
+        formatted_text: Option<&str>,
+        now_ms: u64,
+    ) {
+        let sid = Self::session_key(event);
 
         if is_agent_activity_start_kind(&event.kind) {
-            self.active_agents.insert(event.agent.clone());
+            let sessions = self.active_sessions.entry(event.agent.clone()).or_default();
+            let entry = sessions
+                .entry(sid.to_string())
+                .or_insert_with(|| SessionActivity {
+                    last_seen_ms: now_ms,
+                    prompt_phase: false,
+                    latest_active_text: None,
+                });
+            entry.last_seen_ms = now_ms;
+            if event.kind == "user.prompt" {
+                entry.prompt_phase =
+                    subject_message("Thinking", event.tool_input.as_ref()).is_some();
+            } else if event.kind != "thinking" {
+                entry.prompt_phase = false;
+            }
+            if let Some(text) = formatted_text {
+                entry.latest_active_text = Some(text.to_string());
+            }
+            return;
+        }
+
+        if event.kind == "tool.after" {
+            if let Some(sessions) = self.active_sessions.get_mut(&event.agent) {
+                if let Some(entry) = sessions.get_mut(sid) {
+                    entry.last_seen_ms = now_ms;
+                    entry.prompt_phase = false;
+                    if let Some(text) = formatted_text {
+                        entry.latest_active_text = Some(text.to_string());
+                    }
+                }
+            }
             return;
         }
 
@@ -441,7 +686,17 @@ impl RuntimeCore {
             || event.kind == "turn.interrupt"
             || event.kind == "session.error"
         {
-            self.active_agents.remove(&event.agent);
+            if let Some(sessions) = self.active_sessions.get_mut(&event.agent) {
+                if sid.is_empty() {
+                    sessions.clear();
+                } else {
+                    sessions.remove(sid);
+                    sessions.remove("");
+                }
+                if sessions.is_empty() {
+                    self.active_sessions.remove(&event.agent);
+                }
+            }
         }
     }
 }
@@ -827,10 +1082,12 @@ fn parse_http_request(request: &[u8]) -> Result<ParsedHttpRequest, u16> {
 
 fn handle_connection(
     mut stream: TcpStream,
-    core: Arc<Mutex<RuntimeCore>>,
+    core: &Arc<Mutex<RuntimeCore>>,
+    condvar: &Arc<Condvar>,
+    logger: &RotatingLog,
     on_state: &(dyn Fn(RuntimeUpdate) + Send + Sync),
 ) {
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(750)));
+    let _ = stream.set_read_timeout(Some(HTTP_READ_TIMEOUT));
     let mut buffer = Vec::with_capacity(4096);
     let mut chunk = [0_u8; 4096];
 
@@ -855,14 +1112,23 @@ fn handle_connection(
         }
     }
 
-    let mut core = core.lock().expect("runtime core poisoned");
-    let response = handle_http_request(&mut core, &buffer, now_ms());
-    if response.status_code == 202 {
-        let status = core.status();
-        let update = RuntimeUpdate {
-            current_state: status.current_state,
-            messages: status.messages,
-        };
+    let (response, log_line, maybe_update) = {
+        let mut guard = core.lock().expect("runtime core poisoned");
+        let (response, log_line) = handle_http_request_inner(&mut guard, &buffer, now_ms());
+        let maybe_update = (response.status_code == 202).then(|| RuntimeUpdate {
+            current_state: guard.current_state(),
+            messages: guard.messages.clone(),
+        });
+        (response, log_line, maybe_update)
+    };
+
+    condvar.notify_all();
+
+    if let Some(line) = log_line {
+        let _ = logger.append_line(&line);
+    }
+
+    if let Some(update) = maybe_update {
         dev_log_runtime(
             "tauri.emit.pet-state-changed",
             serde_json::json!({
@@ -872,6 +1138,7 @@ fn handle_connection(
         );
         on_state(update);
     }
+
     let _ = stream.write_all(&response.into_bytes());
 }
 

@@ -711,7 +711,10 @@ fn extract_tool_input(
                 "file_path",
                 "filePath",
                 "file",
+                "target_file",
                 "TargetFile",
+                "target_notebook",
+                "relative_workspace_path",
                 "AbsolutePath",
                 "notebook_path",
             ],
@@ -721,6 +724,7 @@ fn extract_tool_input(
             args_obj,
             &[
                 "path",
+                "target_directory",
                 "DirectoryPath",
                 "SearchDirectory",
                 "SearchPath",
@@ -734,7 +738,17 @@ fn extract_tool_input(
             normalized.insert("command".to_string(), Value::String(command.to_string()));
         }
 
-        if let Some(pattern) = str_field(args_obj, &["pattern", "Pattern", "query", "Query"]) {
+        if let Some(pattern) = str_field(
+            args_obj,
+            &[
+                "pattern",
+                "Pattern",
+                "glob_pattern",
+                "glob",
+                "query",
+                "Query",
+            ],
+        ) {
             normalized.insert("pattern".to_string(), Value::String(pattern.to_string()));
         }
 
@@ -746,9 +760,11 @@ fn extract_tool_input(
             normalized.insert("description".to_string(), Value::String(description));
         }
 
-        if tool_name.is_some_and(|name| name.eq_ignore_ascii_case("call_mcp_tool")) {
-            let server = str_field(args_obj, &["ServerName", "server"]);
-            let tool = str_field(args_obj, &["ToolName", "tool"]);
+        if tool_name.is_some_and(|name| {
+            name.eq_ignore_ascii_case("call_mcp_tool") || name.eq_ignore_ascii_case("callmcptool")
+        }) {
+            let server = str_field(args_obj, &["ServerName", "server", "serverName"]);
+            let tool = str_field(args_obj, &["ToolName", "tool", "toolName"]);
             let mcp_label = match (server, tool) {
                 (Some(server), Some(tool)) => Some(format!("{server}/{tool}")),
                 (None, Some(tool)) => Some(tool.to_string()),

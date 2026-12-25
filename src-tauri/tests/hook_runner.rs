@@ -203,18 +203,41 @@ fn grok_build_events_and_cross_compat_deduplication_prevent_duplicate_claude_or_
     let grok_pre = evaluate_hook(
         "grok",
         "PreToolUse",
-        br#"{"hookEventName":"pre_tool_use","toolName":"run_terminal_cmd","toolInput":{"command":"cargo test"}}"#,
+        br#"{"hookEventName":"pre_tool_use","toolName":"run_terminal_command","toolInput":{"command":"cargo test"}}"#,
         &grok_env,
     );
     assert_eq!(grok_pre.stdout, r#"{"decision":"allow"}"#);
     let grok_event = grok_pre.event.unwrap();
     assert_eq!(grok_event.agent, "grok");
     assert_eq!(grok_event.kind, "tool.before");
-    assert_eq!(grok_event.tool.as_deref(), Some("run_terminal_cmd"));
+    assert_eq!(grok_event.tool.as_deref(), Some("run_terminal_command"));
     assert_eq!(grok_event.session_id.as_deref(), Some("grok-sess-42"));
     assert_eq!(
         grok_event.tool_input,
         Some(json!({ "command": "cargo test" }))
+    );
+
+    // Grok ReadFileInput uses `target_file` and Glob uses `glob_pattern` + `target_directory`.
+    let grok_read = evaluate_hook(
+        "grok",
+        "PreToolUse",
+        br#"{"hookEventName":"pre_tool_use","toolName":"read_file","toolInput":{"target_file":"/Users/you/project/package.json"}}"#,
+        &grok_env,
+    );
+    assert_eq!(
+        grok_read.event.unwrap().tool_input,
+        Some(json!({ "filePath": "/Users/you/project/package.json" }))
+    );
+
+    let grok_list = evaluate_hook(
+        "grok",
+        "PreToolUse",
+        br#"{"hookEventName":"pre_tool_use","toolName":"list_dir","toolInput":{"glob_pattern":".codegraph/**","target_directory":"/Users/you/project"}}"#,
+        &grok_env,
+    );
+    assert_eq!(
+        grok_list.event.unwrap().tool_input,
+        Some(json!({ "path": "/Users/you/project", "pattern": ".codegraph/**" }))
     );
 
     // Grok StopCancelled -> turn.interrupt

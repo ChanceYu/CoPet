@@ -54,8 +54,12 @@ impl DerivedPetState {
 const MIN_DWELL_MS: u64 = 200;
 const MIN_PROMPT_JUMP_MS: u64 = 600;
 const TEMP_STATE_IDLE_AFTER_MS: u64 = 1_500;
-const THINKING_IDLE_AFTER_MS: u64 = 30_000;
-const WAITING_IDLE_AFTER_MS: u64 = 30_000;
+/// Watchdog fallback timeout for span-based active states (`Thinking`, `Waiting`,
+/// `Running`, `Review`). Normal completion transitions immediately via paired
+/// `tool.after`, `tool.failure`, `turn.interrupt`, or `session.stop` events;
+/// this 3-minute ceiling keeps long builds/tests/deep-thinking turns visually
+/// active while still recovering if an agent process crashes mid-step.
+pub const ACTIVE_SPAN_WATCHDOG_MS: u64 = 180_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolCategory {
@@ -80,32 +84,58 @@ pub fn classify_tool(tool_name: &str) -> ToolCategory {
         "edit"
         | "edit_file"
         | "search_replace"
+        | "strreplace"
+        | "str_replace"
+        | "hashline_edit"
         | "multiedit"
         | "multi_edit"
         | "apply_patch"
+        | "editnotebook"
         | "notebookedit"
         | "notebook_edit"
         | "replace_file_content"
         | "multi_replace_file_content" => ToolCategory::Edit,
         "write" | "write_file" | "create" | "create_file" | "write_to_file" => ToolCategory::Write,
-        "bash" | "shell" | "powershell" | "run_command" | "run_terminal_cmd" | "exec_command"
+        "bash"
+        | "shell"
+        | "powershell"
+        | "run_command"
+        | "run_terminal_cmd"
+        | "run_terminal_command"
+        | "exec_command"
+        | "awaitshell"
+        | "get_command_or_subagent_output"
         | "monitor" => ToolCategory::Shell,
         "grep" | "grep_search" | "ripgrep" | "search" | "codebase_search" => ToolCategory::Grep,
-        "glob" | "glob_file_search" | "list_dir" | "ls" | "find" | "find_by_name"
-        | "list_resources" | "file_search" | "tool_search" | "toolsearch" => ToolCategory::Glob,
-        "web_fetch" | "webfetch" | "websearch" | "web_search" | "search_web"
-        | "read_url_content" => ToolCategory::WebFetch,
-        "task" | "agent" | "invoke_subagent" | "define_subagent" | "manage_subagents"
-        | "send_message" | "spawn_agent" | "send_input" | "wait" | "run_workflow" | "swarm" => {
-            ToolCategory::Subagent
+        "glob" | "glob_file_search" | "list" | "list_dir" | "listdir" | "ls" | "find"
+        | "find_by_name" | "list_resources" | "file_search" | "tool_search" | "toolsearch" => {
+            ToolCategory::Glob
         }
+        "web_fetch" | "webfetch" | "fetch" | "websearch" | "web_search" | "search_web"
+        | "read_url_content" => ToolCategory::WebFetch,
+        "task"
+        | "agent"
+        | "invoke_subagent"
+        | "define_subagent"
+        | "manage_subagents"
+        | "send_message"
+        | "spawn_agent"
+        | "spawn_subagent"
+        | "sendsubagentmessage"
+        | "send_subagent_message"
+        | "send_input"
+        | "wait"
+        | "run_workflow"
+        | "swarm" => ToolCategory::Subagent,
         "ask_question"
+        | "askquestion"
+        | "cursor/ask_question"
         | "askuserquestion"
         | "ask_user_question"
         | "ask_followup_question"
         | "ask_user"
         | "request_user_input" => ToolCategory::AskUser,
-        "call_mcp_tool" => ToolCategory::Mcp,
+        "call_mcp_tool" | "callmcptool" | "getmcptools" => ToolCategory::Mcp,
         _ if lowered.starts_with("mcp__") || lowered.starts_with("mcp_") => ToolCategory::Mcp,
         _ => ToolCategory::Other,
     }
@@ -115,15 +145,14 @@ impl PetStateId {
     fn automatic_idle_delay_ms(self) -> Option<u64> {
         match self {
             Self::Idle => None,
-            Self::Thinking => Some(THINKING_IDLE_AFTER_MS),
-            Self::Waiting => Some(WAITING_IDLE_AFTER_MS),
+            Self::Thinking | Self::Waiting | Self::Running | Self::Review => {
+                Some(ACTIVE_SPAN_WATCHDOG_MS)
+            }
             Self::RunningRight
             | Self::RunningLeft
             | Self::Waving
             | Self::Jumping
-            | Self::Failed
-            | Self::Running
-            | Self::Review => Some(TEMP_STATE_IDLE_AFTER_MS),
+            | Self::Failed => Some(TEMP_STATE_IDLE_AFTER_MS),
         }
     }
 }
@@ -149,6 +178,18 @@ impl EventStateEngine {
         self.current.clone()
     }
 
+    pub fn next_deadline_ms(&self) -> Option<u64> {
+        match (
+            self.pending_thinking_at_ms.map(|(switch_at, _)| switch_at),
+            self.current.idle_after_ms,
+        ) {
+            (Some(left), Some(right)) => Some(left.min(right)),
+            (Some(left), None) => Some(left),
+            (None, Some(right)) => Some(right),
+            (None, None) => None,
+        }
+    }
+
     pub fn apply_event(&mut self, event: RuntimeEvent, now_ms: u64) -> DerivedPetState {
         if event.kind == "turn.interrupt" {
             self.pending_thinking_at_ms = None;
@@ -166,7 +207,7 @@ impl EventStateEngine {
         if next == PetStateId::Thinking && self.current.state == PetStateId::Jumping {
             let jump_until = self.current.since_ms.saturating_add(MIN_PROMPT_JUMP_MS);
             if now_ms < jump_until {
-                let thinking_idle_after = now_ms.saturating_add(THINKING_IDLE_AFTER_MS);
+                let thinking_idle_after = now_ms.saturating_add(ACTIVE_SPAN_WATCHDOG_MS);
                 self.pending_thinking_at_ms = Some((jump_until, thinking_idle_after));
                 return self.current();
             }

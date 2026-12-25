@@ -88,7 +88,7 @@ fn runtime_core_normalizes_thinking_and_tracks_it_as_agent_activity() {
         .unwrap();
 
     assert_eq!(thinking.state, PetStateId::Thinking);
-    assert_eq!(thinking.idle_after_ms, Some(30_100));
+    assert_eq!(thinking.idle_after_ms, Some(180_100));
     assert_eq!(core.status().messages[0].text, "Thinking...");
 
     let stopped = core
@@ -606,6 +606,102 @@ fn runtime_core_handles_turn_interrupt_and_ask_user_tools() {
     )
     .unwrap();
     assert_eq!(core.status().messages[0].updated_at_ms, 250);
+}
+
+#[test]
+fn runtime_core_isolates_concurrent_sessions_and_evicts_crashed_sessions_by_ttl() {
+    use copet_lib::runtime_server::STALE_SESSION_TTL_MS;
+
+    let mut core = RuntimeCore::new("secret".to_string());
+
+    // Session A starts a long build
+    core.handle_event(
+        Some("Bearer secret"),
+        RuntimeEvent {
+            agent: "codex".to_string(),
+            kind: "tool.before".to_string(),
+            tool: Some("exec_command".to_string()),
+            tool_input: Some(json!({ "command": "cargo build --release" })),
+            session_id: Some("sess-a".to_string()),
+            timestamp: None,
+        },
+        1_000,
+    )
+    .unwrap();
+
+    // Session B starts and finishes a short prompt concurrently
+    core.handle_event(
+        Some("Bearer secret"),
+        RuntimeEvent {
+            agent: "codex".to_string(),
+            kind: "user.prompt".to_string(),
+            tool: None,
+            tool_input: Some(json!({ "subject": "quick question" })),
+            session_id: Some("sess-b".to_string()),
+            timestamp: None,
+        },
+        1_200,
+    )
+    .unwrap();
+    core.handle_event(
+        Some("Bearer secret"),
+        RuntimeEvent {
+            agent: "codex".to_string(),
+            kind: "session.stop".to_string(),
+            tool: None,
+            tool_input: None,
+            session_id: Some("sess-b".to_string()),
+            timestamp: None,
+        },
+        1_500,
+    )
+    .unwrap();
+
+    // Because Session A is still running, Codex's bubble falls back to Session A's task
+    assert_eq!(
+        core.status().messages[0].text,
+        "Running cargo build --release"
+    );
+
+    // When Session A finally finishes, its Stop is NOT suppressed and celebrates!
+    let done = core
+        .handle_event(
+            Some("Bearer secret"),
+            RuntimeEvent {
+                agent: "codex".to_string(),
+                kind: "session.stop".to_string(),
+                tool: None,
+                tool_input: None,
+                session_id: Some("sess-a".to_string()),
+                timestamp: None,
+            },
+            35_000,
+        )
+        .unwrap();
+    assert_eq!(done.state, PetStateId::Waving);
+    assert_eq!(core.status().messages[0].text, "Done.");
+
+    // Start a crashed session that never emits Stop; advance past TTL -> evicted
+    core.handle_event(
+        Some("Bearer secret"),
+        RuntimeEvent {
+            agent: "grok".to_string(),
+            kind: "tool.before".to_string(),
+            tool: Some("run_terminal_cmd".to_string()),
+            tool_input: Some(json!({ "command": "hang-forever" })),
+            session_id: Some("grok-crashed".to_string()),
+            timestamp: None,
+        },
+        40_000,
+    )
+    .unwrap();
+    assert!(core.status().messages.iter().any(|m| m.agent == "grok"));
+
+    core.advance_time(40_000 + STALE_SESSION_TTL_MS + 1);
+    assert!(
+        core.status().messages.iter().all(|m| m.agent != "grok"),
+        "crashed session bubble should be evicted after TTL"
+    );
 }
 
 #[test]

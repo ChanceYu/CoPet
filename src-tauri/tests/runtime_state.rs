@@ -63,9 +63,25 @@ fn thinking_uses_extended_automatic_idle_timeout() {
     let thinking = engine.apply_event(event("thinking", None), 1_000);
 
     assert_eq!(thinking.state, PetStateId::Thinking);
-    assert_eq!(thinking.idle_after_ms, Some(31_000));
-    assert_eq!(engine.advance_time(30_999).state, PetStateId::Thinking);
-    assert_eq!(engine.advance_time(31_000).state, PetStateId::Idle);
+    assert_eq!(thinking.idle_after_ms, Some(181_000));
+    assert_eq!(engine.next_deadline_ms(), Some(181_000));
+    assert_eq!(engine.advance_time(180_999).state, PetStateId::Thinking);
+    assert_eq!(engine.advance_time(181_000).state, PetStateId::Idle);
+    assert_eq!(engine.next_deadline_ms(), None);
+}
+
+#[test]
+fn running_and_review_states_remain_active_during_long_tool_execution_until_tool_after() {
+    let mut engine = EventStateEngine::new();
+
+    let running = engine.apply_event(event("tool.before", Some("Bash")), 1_000);
+    assert_eq!(running.state, PetStateId::Running);
+    // Still running after 45 seconds of compilation
+    assert_eq!(engine.advance_time(46_000).state, PetStateId::Running);
+    // Immediately returns to Idle when paired tool.after arrives
+    let finished = engine.apply_event(event("tool.after", Some("Bash")), 46_500);
+    assert_eq!(finished.state, PetStateId::Idle);
+    assert_eq!(engine.next_deadline_ms(), None);
 }
 
 #[test]
@@ -75,10 +91,10 @@ fn waiting_uses_extended_automatic_idle_timeout_and_preempts_on_next_event() {
     let waiting = engine.apply_event(event("permission.waiting", None), 2_000);
 
     assert_eq!(waiting.state, PetStateId::Waiting);
-    assert_eq!(waiting.idle_after_ms, Some(32_000));
-    assert_eq!(engine.advance_time(20_000).state, PetStateId::Waiting);
+    assert_eq!(waiting.idle_after_ms, Some(182_000));
+    assert_eq!(engine.advance_time(60_000).state, PetStateId::Waiting);
 
-    let running = engine.apply_event(event("tool.before", Some("Bash")), 20_500);
+    let running = engine.apply_event(event("tool.before", Some("Bash")), 60_500);
     assert_eq!(running.state, PetStateId::Running);
 }
 
@@ -91,11 +107,12 @@ fn jumping_protects_prompt_feedback_window_before_promoting_to_thinking() {
 
     let still_jumping = engine.apply_event(event("thinking", None), 1_005);
     assert_eq!(still_jumping.state, PetStateId::Jumping);
+    assert_eq!(engine.next_deadline_ms(), Some(1_600));
     assert_eq!(engine.advance_time(1_599).state, PetStateId::Jumping);
 
     let promoted = engine.advance_time(1_600);
     assert_eq!(promoted.state, PetStateId::Thinking);
-    assert_eq!(promoted.idle_after_ms, Some(31_005));
+    assert_eq!(promoted.idle_after_ms, Some(181_005));
 }
 
 #[test]
