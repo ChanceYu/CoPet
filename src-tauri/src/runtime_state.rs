@@ -52,20 +52,76 @@ impl DerivedPetState {
 }
 
 const MIN_DWELL_MS: u64 = 200;
+const MIN_PROMPT_JUMP_MS: u64 = 600;
 const TEMP_STATE_IDLE_AFTER_MS: u64 = 1_500;
 const THINKING_IDLE_AFTER_MS: u64 = 30_000;
+const WAITING_IDLE_AFTER_MS: u64 = 30_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolCategory {
+    Read,
+    Edit,
+    Write,
+    Shell,
+    Grep,
+    Glob,
+    WebFetch,
+    Subagent,
+    AskUser,
+    Mcp,
+    Other,
+}
+
+pub fn classify_tool(tool_name: &str) -> ToolCategory {
+    let lowered = tool_name.trim().to_ascii_lowercase();
+    match lowered.as_str() {
+        "read" | "read_file" | "view" | "view_file" | "view_image" | "read_resource"
+        | "notebookread" | "notebook_read" => ToolCategory::Read,
+        "edit"
+        | "edit_file"
+        | "search_replace"
+        | "multiedit"
+        | "multi_edit"
+        | "apply_patch"
+        | "notebookedit"
+        | "notebook_edit"
+        | "replace_file_content"
+        | "multi_replace_file_content" => ToolCategory::Edit,
+        "write" | "write_file" | "create" | "create_file" | "write_to_file" => ToolCategory::Write,
+        "bash" | "shell" | "powershell" | "run_command" | "run_terminal_cmd" | "exec_command"
+        | "monitor" => ToolCategory::Shell,
+        "grep" | "grep_search" | "ripgrep" | "search" | "codebase_search" => ToolCategory::Grep,
+        "glob" | "glob_file_search" | "list_dir" | "ls" | "find" | "find_by_name"
+        | "list_resources" | "file_search" | "tool_search" | "toolsearch" => ToolCategory::Glob,
+        "web_fetch" | "webfetch" | "websearch" | "web_search" | "search_web"
+        | "read_url_content" => ToolCategory::WebFetch,
+        "task" | "agent" | "invoke_subagent" | "define_subagent" | "manage_subagents"
+        | "send_message" | "spawn_agent" | "send_input" | "wait" | "run_workflow" | "swarm" => {
+            ToolCategory::Subagent
+        }
+        "ask_question"
+        | "askuserquestion"
+        | "ask_user_question"
+        | "ask_followup_question"
+        | "ask_user"
+        | "request_user_input" => ToolCategory::AskUser,
+        "call_mcp_tool" => ToolCategory::Mcp,
+        _ if lowered.starts_with("mcp__") || lowered.starts_with("mcp_") => ToolCategory::Mcp,
+        _ => ToolCategory::Other,
+    }
+}
 
 impl PetStateId {
     fn automatic_idle_delay_ms(self) -> Option<u64> {
         match self {
             Self::Idle => None,
             Self::Thinking => Some(THINKING_IDLE_AFTER_MS),
+            Self::Waiting => Some(WAITING_IDLE_AFTER_MS),
             Self::RunningRight
             | Self::RunningLeft
             | Self::Waving
             | Self::Jumping
             | Self::Failed
-            | Self::Waiting
             | Self::Running
             | Self::Review => Some(TEMP_STATE_IDLE_AFTER_MS),
         }
@@ -74,6 +130,7 @@ impl PetStateId {
 
 pub struct EventStateEngine {
     current: DerivedPetState,
+    pending_thinking_at_ms: Option<(u64, u64)>,
 }
 
 impl EventStateEngine {
@@ -84,6 +141,7 @@ impl EventStateEngine {
                 since_ms: 0,
                 idle_after_ms: None,
             },
+            pending_thinking_at_ms: None,
         }
     }
 
@@ -92,13 +150,29 @@ impl EventStateEngine {
     }
 
     pub fn apply_event(&mut self, event: RuntimeEvent, now_ms: u64) -> DerivedPetState {
+        if event.kind == "turn.interrupt" {
+            self.pending_thinking_at_ms = None;
+            return self.set_state(PetStateId::Idle, now_ms, None);
+        }
+
         let Some(next) = map_event_to_state(&event) else {
             return self.current();
         };
         if next == PetStateId::Idle {
+            self.pending_thinking_at_ms = None;
             return self.request_idle(now_ms);
         }
 
+        if next == PetStateId::Thinking && self.current.state == PetStateId::Jumping {
+            let jump_until = self.current.since_ms.saturating_add(MIN_PROMPT_JUMP_MS);
+            if now_ms < jump_until {
+                let thinking_idle_after = now_ms.saturating_add(THINKING_IDLE_AFTER_MS);
+                self.pending_thinking_at_ms = Some((jump_until, thinking_idle_after));
+                return self.current();
+            }
+        }
+
+        self.pending_thinking_at_ms = None;
         let idle_after_ms = next
             .automatic_idle_delay_ms()
             .map(|delay_ms| now_ms.saturating_add(delay_ms));
@@ -106,11 +180,19 @@ impl EventStateEngine {
     }
 
     pub fn advance_time(&mut self, now_ms: u64) -> DerivedPetState {
+        if let Some((switch_at_ms, thinking_idle_after_ms)) = self.pending_thinking_at_ms {
+            if now_ms >= switch_at_ms {
+                self.pending_thinking_at_ms = None;
+                return self.set_state(PetStateId::Thinking, now_ms, Some(thinking_idle_after_ms));
+            }
+        }
+
         if self
             .current
             .idle_after_ms
             .is_some_and(|idle_after| now_ms >= idle_after)
         {
+            self.pending_thinking_at_ms = None;
             self.set_state(PetStateId::Idle, now_ms, None);
         }
 
@@ -177,6 +259,7 @@ pub fn normalize_runtime_event(mut event: RuntimeEvent) -> RuntimeEvent {
 pub fn canonical_agent_id(agent: &str) -> Option<&'static str> {
     match agent.trim().to_ascii_lowercase().as_str() {
         "claude" | "claude_code" | "claudecode" => Some("claude-code"),
+        "grok-build" | "grok_build" | "grokbuild" => Some("grok"),
         "cursor-agent" | "cursor_agent" | "cursoragent" => Some("cursor"),
         "open-code" | "open_code" => Some("opencode"),
         "pi-agent" | "pi_agent" | "piagent" => Some("pi"),
@@ -186,20 +269,29 @@ pub fn canonical_agent_id(agent: &str) -> Option<&'static str> {
 
 pub fn canonical_event_kind(kind: &str) -> Option<&'static str> {
     match kind.trim().to_ascii_lowercase().as_str() {
-        "user.prompt" | "userpromptsubmit" | "beforeagent" | "beforesubmitprompt"
-        | "before_agent_start" | "tui.prompt.append" => Some("user.prompt"),
-        "thinking" => Some("thinking"),
-        "tool.before" | "pretooluse" | "beforetool" | "tool.execute.before" | "tool_call" => {
+        "user.prompt"
+        | "userpromptsubmit"
+        | "userpromptsubmitted"
+        | "beforesubmitprompt"
+        | "before_agent_start"
+        | "tui.prompt.append" => Some("user.prompt"),
+        "thinking" | "premodelrequest" | "pre_model_request" | "posttoolbatch"
+        | "post_tool_batch" => Some("thinking"),
+        "tool.before" | "pretooluse" | "pre_tool_use" | "tool.execute.before" | "tool_call" => {
             Some("tool.before")
         }
-        "tool.after" | "posttooluse" | "aftertool" | "tool.execute.after" | "tool_result" => {
+        "tool.after" | "posttooluse" | "post_tool_use" | "tool.execute.after" | "tool_result" => {
             Some("tool.after")
         }
-        "permission.waiting" | "session.waiting" | "permissionrequest" | "notification"
-        | "permission.asked" => Some("permission.waiting"),
-        "session.stop" | "session.end" | "stop" | "sessionend" | "session.idle" | "agent_end"
-        | "session_shutdown" => Some("session.stop"),
-        "session.error" | "posttoolusefailure" => Some("session.error"),
+        "tool.failure" | "posttoolusefailure" | "post_tool_use_failure" => Some("tool.failure"),
+        "permission.waiting" | "session.waiting" | "permissionrequest" | "permission_request"
+        | "notification" | "elicitation" | "permission.asked" => Some("permission.waiting"),
+        "session.stop" | "session.end" | "stop" | "agentstop" | "sessionend" | "session_end"
+        | "session.idle" | "agent_end" | "session_shutdown" => Some("session.stop"),
+        "turn.interrupt" | "interrupt" | "stopcancelled" | "stop_cancelled" => {
+            Some("turn.interrupt")
+        }
+        "session.error" | "stopfailure" | "stop_failure" | "erroroccurred" => Some("session.error"),
         _ => None,
     }
 }
@@ -211,7 +303,7 @@ pub fn agent_display_name(agent: &str) -> &str {
         "claude-code" => "Claude Code",
         "copilot" => "Copilot CLI",
         "cursor" => "Cursor",
-        "gemini" => "Gemini",
+        "grok" => "Grok Build",
         "opencode" => "OpenCode",
         "pi" => "Pi",
         _ => agent,
@@ -251,31 +343,32 @@ fn is_test_command(tool_input: Option<&Value>) -> bool {
 fn map_event_to_state(event: &RuntimeEvent) -> Option<PetStateId> {
     match event.kind.as_str() {
         "user.prompt" => Some(PetStateId::Jumping),
-        "tool.before"
-            if is_review_tool(event.tool.as_deref())
-                || is_test_command(event.tool_input.as_ref()) =>
-        {
-            Some(PetStateId::Review)
+        "tool.before" => {
+            let category = event.tool.as_deref().map(classify_tool);
+            match category {
+                Some(ToolCategory::AskUser) => Some(PetStateId::Waiting),
+                Some(
+                    ToolCategory::Read
+                    | ToolCategory::Grep
+                    | ToolCategory::Glob
+                    | ToolCategory::WebFetch,
+                ) => Some(PetStateId::Review),
+                Some(ToolCategory::Shell) if is_test_command(event.tool_input.as_ref()) => {
+                    Some(PetStateId::Review)
+                }
+                _ if is_test_command(event.tool_input.as_ref()) => Some(PetStateId::Review),
+                _ => Some(PetStateId::Running),
+            }
         }
-        "tool.before" => Some(PetStateId::Running),
         "tool.after" => Some(PetStateId::Idle),
+        "tool.failure" => Some(PetStateId::Failed),
         "permission.waiting" | "session.waiting" => Some(PetStateId::Waiting),
         "session.stop" | "session.end" => Some(PetStateId::Waving),
+        "turn.interrupt" => Some(PetStateId::Idle),
         "session.error" => Some(PetStateId::Failed),
         "thinking" => Some(PetStateId::Thinking),
         _ => None,
     }
-}
-
-fn is_review_tool(tool: Option<&str>) -> bool {
-    matches!(
-        tool.map(|value| value.to_ascii_lowercase()),
-        Some(tool)
-            if matches!(
-                tool.as_str(),
-                "read" | "grep" | "glob" | "ls" | "find" | "search" | "websearch"
-            )
-    )
 }
 
 pub struct TokenBucket {

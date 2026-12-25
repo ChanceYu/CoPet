@@ -15,8 +15,8 @@ use std::{
 use crate::{
     diagnostics::RotatingLog,
     runtime_state::{
-        agent_display_name, normalize_runtime_event, BoundedEventQueue, DerivedPetState,
-        EventStateEngine, RuntimeEvent, TokenBucket,
+        agent_display_name, classify_tool, normalize_runtime_event, BoundedEventQueue,
+        DerivedPetState, EventStateEngine, RuntimeEvent, TokenBucket, ToolCategory,
     },
 };
 
@@ -234,6 +234,7 @@ pub struct RuntimeCore {
     bucket: TokenBucket,
     messages: Vec<AgentMessage>,
     active_agents: HashSet<String>,
+    prompt_phase_agents: HashSet<String>,
     logger: Option<RotatingLog>,
     accepted_events: u64,
     rejected_events: u64,
@@ -248,6 +249,7 @@ impl RuntimeCore {
             bucket: TokenBucket::new(30, 60),
             messages: Vec::new(),
             active_agents: HashSet::new(),
+            prompt_phase_agents: HashSet::new(),
             logger: None,
             accepted_events: 0,
             rejected_events: 0,
@@ -350,6 +352,7 @@ impl RuntimeCore {
     pub fn clear_agent_messages(&mut self, agent: &str) -> RuntimeUpdate {
         self.messages.retain(|message| message.agent != agent);
         self.active_agents.remove(agent);
+        self.prompt_phase_agents.remove(agent);
         RuntimeUpdate {
             current_state: self.engine.current(),
             messages: self.messages.clone(),
@@ -403,21 +406,41 @@ impl RuntimeCore {
         if self.should_suppress_event(event) {
             return None;
         }
+        if event.kind == "thinking"
+            && subject_message("Thinking", event.tool_input.as_ref()).is_none()
+            && self.prompt_phase_agents.contains(&event.agent)
+        {
+            return None;
+        }
 
         agent_message_for_event(event, now_ms)
     }
 
     fn should_suppress_event(&self, event: &RuntimeEvent) -> bool {
-        is_session_stop_kind(&event.kind) && !self.active_agents.contains(&event.agent)
+        (is_session_stop_kind(&event.kind) || event.kind == "turn.interrupt")
+            && !self.active_agents.contains(&event.agent)
     }
 
     fn record_agent_activity(&mut self, event: &RuntimeEvent) {
-        if is_agent_activity_start_event(event) {
+        if event.kind == "user.prompt" {
+            if subject_message("Thinking", event.tool_input.as_ref()).is_some() {
+                self.prompt_phase_agents.insert(event.agent.clone());
+            } else {
+                self.prompt_phase_agents.remove(&event.agent);
+            }
+        } else if event.kind != "thinking" {
+            self.prompt_phase_agents.remove(&event.agent);
+        }
+
+        if is_agent_activity_start_kind(&event.kind) {
             self.active_agents.insert(event.agent.clone());
             return;
         }
 
-        if is_session_stop_kind(&event.kind) || event.kind == "session.error" {
+        if is_session_stop_kind(&event.kind)
+            || event.kind == "turn.interrupt"
+            || event.kind == "session.error"
+        {
             self.active_agents.remove(&event.agent);
         }
     }
@@ -482,16 +505,13 @@ fn is_session_stop_kind(kind: &str) -> bool {
 fn is_agent_activity_start_kind(kind: &str) -> bool {
     matches!(
         kind,
-        "user.prompt" | "thinking" | "tool.before" | "permission.waiting" | "session.waiting"
+        "user.prompt"
+            | "thinking"
+            | "tool.before"
+            | "tool.failure"
+            | "permission.waiting"
+            | "session.waiting"
     )
-}
-
-fn is_agent_activity_start_event(event: &RuntimeEvent) -> bool {
-    if event.agent == "antigravity" && event.kind == "user.prompt" {
-        return false;
-    }
-
-    is_agent_activity_start_kind(&event.kind)
 }
 
 fn format_agent_message(event: &RuntimeEvent) -> Option<String> {
@@ -502,11 +522,25 @@ fn format_agent_message(event: &RuntimeEvent) -> Option<String> {
         ),
         "permission.waiting" | "session.waiting" => Some("Waiting for you...".to_string()),
         kind if is_session_stop_kind(kind) => Some("Done.".to_string()),
+        "turn.interrupt" => Some("Canceled.".to_string()),
+        "tool.failure" => Some(format_tool_failure_message(
+            event.tool.as_deref(),
+            event.tool_input.as_ref(),
+        )),
         "session.error" => Some(
             subject_message("Error", event.tool_input.as_ref())
+                .or_else(|| error_message("Error", event.tool_input.as_ref()))
                 .unwrap_or_else(|| "Error.".to_string()),
         ),
         "tool.after" if event.tool.is_none() && event.tool_input.is_none() => None,
+        "tool.before"
+            if event
+                .tool
+                .as_deref()
+                .is_some_and(|name| classify_tool(name) == ToolCategory::AskUser) =>
+        {
+            Some("Waiting for you...".to_string())
+        }
         "tool.before" | "tool.after" => {
             let tool_name = event.tool.as_deref().unwrap_or("tool");
             Some(format_tool_message(
@@ -517,6 +551,37 @@ fn format_agent_message(event: &RuntimeEvent) -> Option<String> {
         }
         _ => None,
     }
+}
+
+fn error_message(prefix: &str, tool_input: Option<&serde_json::Value>) -> Option<String> {
+    string_field(tool_input, "error")
+        .map(compact_whitespace)
+        .filter(|text| !text.is_empty())
+        .map(|text| format!("{prefix}: {}", clip(&text, 56)))
+}
+
+fn format_tool_failure_message(
+    tool_name: Option<&str>,
+    tool_input: Option<&serde_json::Value>,
+) -> String {
+    if let Some(command) = string_field(tool_input, "command") {
+        let command = compact_whitespace(command);
+        if !command.is_empty() {
+            return format!("Failed: {}", clip(&command, 56));
+        }
+    }
+    if let Some(name) = path_subject(tool_input) {
+        return format!("Failed: {name}");
+    }
+    if let Some(detail) =
+        subject_message("Failed", tool_input).or_else(|| error_message("Failed", tool_input))
+    {
+        return detail;
+    }
+    if let Some(tool_name) = tool_name.filter(|name| !name.trim().is_empty()) {
+        return format!("Failed: {}", clip(tool_name.trim(), 28));
+    }
+    "Failed.".to_string()
 }
 
 fn subject_message(prefix: &str, tool_input: Option<&serde_json::Value>) -> Option<String> {
@@ -532,8 +597,8 @@ fn format_tool_message(
     tool_input: Option<&serde_json::Value>,
     past: bool,
 ) -> String {
-    match canonical_tool_kind(tool_name) {
-        "read" => {
+    match classify_tool(tool_name) {
+        ToolCategory::Read => {
             if let Some(name) = path_subject(tool_input) {
                 return if past {
                     format!("Read {name}")
@@ -547,7 +612,7 @@ fn format_tool_message(
                 "Reading file".to_string()
             }
         }
-        "edit" | "write" => {
+        ToolCategory::Edit | ToolCategory::Write => {
             if let Some(name) = path_subject(tool_input) {
                 return if past {
                     format!("Edited {name}")
@@ -561,7 +626,7 @@ fn format_tool_message(
                 "Editing file".to_string()
             }
         }
-        "bash" => {
+        ToolCategory::Shell => {
             if let Some(command) = string_field(tool_input, "command") {
                 let command = compact_whitespace(command);
                 let command = clip(&command, 56);
@@ -577,7 +642,7 @@ fn format_tool_message(
                 "Running command".to_string()
             }
         }
-        "grep" => {
+        ToolCategory::Grep => {
             if let Some(pattern) = string_field(tool_input, "pattern") {
                 let pattern = clip(pattern, 28);
                 return if past {
@@ -592,7 +657,7 @@ fn format_tool_message(
                 "Searching files".to_string()
             }
         }
-        "glob" => {
+        ToolCategory::Glob => {
             if let Some(pattern) = string_field(tool_input, "pattern") {
                 let pattern = clip(pattern, 28);
                 return if past {
@@ -614,7 +679,7 @@ fn format_tool_message(
                 "Listing files".to_string()
             }
         }
-        "webfetch" => {
+        ToolCategory::WebFetch => {
             if let Some(url) = string_field(tool_input, "url") {
                 if let Some(host) = url_host(url) {
                     let host = clip(&host, 28);
@@ -625,13 +690,21 @@ fn format_tool_message(
                     };
                 }
             }
+            if let Some(query) = string_field(tool_input, "pattern") {
+                let query = clip(query, 28);
+                return if past {
+                    format!("Searched \"{query}\"")
+                } else {
+                    format!("Searching \"{query}\"")
+                };
+            }
             if past {
                 "Fetched web".to_string()
             } else {
                 "Searching web".to_string()
             }
         }
-        "task" => {
+        ToolCategory::Subagent => {
             if !past {
                 if let Some(description) = string_field(tool_input, "description")
                     .or_else(|| string_field(tool_input, "subject"))
@@ -645,29 +718,24 @@ fn format_tool_message(
                 "Spawning subagent".to_string()
             }
         }
-        _ => {
-            let name = clip(tool_name, 28);
+        ToolCategory::AskUser => {
+            if past {
+                "Answered".to_string()
+            } else {
+                "Waiting for you...".to_string()
+            }
+        }
+        ToolCategory::Mcp | ToolCategory::Other => {
+            let label = string_field(tool_input, "mcpTool")
+                .filter(|name| !name.is_empty())
+                .unwrap_or(tool_name);
+            let name = clip(label, 28);
             if past {
                 format!("Called {name}")
             } else {
                 format!("Calling {name}")
             }
         }
-    }
-}
-
-fn canonical_tool_kind(tool_name: &str) -> &'static str {
-    match tool_name.to_ascii_lowercase().as_str() {
-        "read" | "view" | "view_file" => "read",
-        "edit" | "multiedit" | "replace_file_content" | "multi_replace_file_content" => "edit",
-        "write" | "create" | "write_to_file" => "write",
-        "bash" | "shell" | "run_command" => "bash",
-        "grep" | "grep_search" => "grep",
-        "glob" | "list_dir" | "find_by_name" => "glob",
-        "web_fetch" | "webfetch" | "websearch" | "search_web" | "read_url_content" => "webfetch",
-        "task" | "agent" | "invoke_subagent" | "define_subagent" | "manage_subagents"
-        | "send_message" => "task",
-        _ => "unknown",
     }
 }
 

@@ -408,35 +408,48 @@ fn runtime_core_updates_existing_message_for_stop_after_agent_activity() {
 }
 
 #[test]
-fn runtime_core_suppresses_antigravity_stop_after_prompt_when_cli_never_started() {
+fn runtime_core_completes_antigravity_prompt_only_turn_cleanly() {
     let mut core = RuntimeCore::new("secret".to_string());
 
-    core.handle_event(
-        Some("Bearer secret"),
-        RuntimeEvent {
-            agent: "antigravity".to_string(),
-            kind: "user.prompt".to_string(),
-            tool: None,
-            tool_input: Some(json!({ "subject": "git commit" })),
-            session_id: None,
-            timestamp: None,
-        },
-        100,
-    )
-    .unwrap();
-    core.handle_event(
-        Some("Bearer secret"),
-        RuntimeEvent {
-            agent: "antigravity".to_string(),
-            kind: "session.stop".to_string(),
-            tool: None,
-            tool_input: None,
-            session_id: None,
-            timestamp: None,
-        },
-        200,
-    )
-    .unwrap();
+    let started = core
+        .handle_event(
+            Some("Bearer secret"),
+            RuntimeEvent {
+                agent: "antigravity".to_string(),
+                kind: "user.prompt".to_string(),
+                tool: None,
+                tool_input: Some(json!({ "subject": "explain architecture" })),
+                session_id: None,
+                timestamp: None,
+            },
+            100,
+        )
+        .unwrap();
+    assert_eq!(started.state, PetStateId::Jumping);
+    assert_eq!(
+        core.status()
+            .messages
+            .iter()
+            .find(|message| message.agent == "antigravity")
+            .unwrap()
+            .text,
+        "Thinking: explain architecture"
+    );
+
+    let finished = core
+        .handle_event(
+            Some("Bearer secret"),
+            RuntimeEvent {
+                agent: "antigravity".to_string(),
+                kind: "session.stop".to_string(),
+                tool: None,
+                tool_input: None,
+                session_id: None,
+                timestamp: None,
+            },
+            200,
+        )
+        .unwrap();
 
     let status = core.status();
     let message = status
@@ -445,9 +458,154 @@ fn runtime_core_suppresses_antigravity_stop_after_prompt_when_cli_never_started(
         .find(|message| message.agent == "antigravity")
         .unwrap();
 
-    assert_eq!(message.text, "Thinking: git commit");
-    assert_eq!(message.updated_at_ms, 100);
-    assert_eq!(status.current_state.state, PetStateId::Jumping);
+    assert_eq!(finished.state, PetStateId::Waving);
+    assert_eq!(message.text, "Done.");
+    assert_eq!(message.updated_at_ms, 200);
+}
+
+#[test]
+fn runtime_core_keeps_agent_active_across_non_terminal_tool_failure_and_preserves_prompt_subject() {
+    let mut core = RuntimeCore::new("secret".to_string());
+
+    core.handle_event(
+        Some("Bearer secret"),
+        RuntimeEvent {
+            agent: "codex".to_string(),
+            kind: "user.prompt".to_string(),
+            tool: None,
+            tool_input: Some(json!({ "subject": "fix failing rust test" })),
+            session_id: None,
+            timestamp: None,
+        },
+        100,
+    )
+    .unwrap();
+    // Immediate PreModelRequest thinking without subject must keep prompt summary.
+    core.handle_event(
+        Some("Bearer secret"),
+        RuntimeEvent {
+            agent: "codex".to_string(),
+            kind: "PreModelRequest".to_string(),
+            tool: None,
+            tool_input: None,
+            session_id: None,
+            timestamp: None,
+        },
+        105,
+    )
+    .unwrap();
+    assert_eq!(
+        core.status().messages[0].text,
+        "Thinking: fix failing rust test"
+    );
+
+    let failed = core
+        .handle_event(
+            Some("Bearer secret"),
+            RuntimeEvent {
+                agent: "codex".to_string(),
+                kind: "tool.failure".to_string(),
+                tool: Some("exec_command".to_string()),
+                tool_input: Some(json!({ "command": "cargo test" })),
+                session_id: None,
+                timestamp: None,
+            },
+            750,
+        )
+        .unwrap();
+    assert_eq!(failed.state, PetStateId::Failed);
+    assert_eq!(core.status().messages[0].text, "Failed: cargo test");
+
+    // Follow-up thinking after a tool call now shows generic Thinking...
+    let follow_up = core
+        .handle_event(
+            Some("Bearer secret"),
+            RuntimeEvent {
+                agent: "codex".to_string(),
+                kind: "thinking".to_string(),
+                tool: None,
+                tool_input: None,
+                session_id: None,
+                timestamp: None,
+            },
+            900,
+        )
+        .unwrap();
+    assert_eq!(follow_up.state, PetStateId::Thinking);
+    assert_eq!(core.status().messages[0].text, "Thinking...");
+
+    // Turn stop must NOT be suppressed after a non-terminal tool.failure!
+    let done = core
+        .handle_event(
+            Some("Bearer secret"),
+            RuntimeEvent {
+                agent: "codex".to_string(),
+                kind: "session.stop".to_string(),
+                tool: None,
+                tool_input: None,
+                session_id: None,
+                timestamp: None,
+            },
+            1_200,
+        )
+        .unwrap();
+    assert_eq!(done.state, PetStateId::Waving);
+    assert_eq!(core.status().messages[0].text, "Done.");
+}
+
+#[test]
+fn runtime_core_handles_turn_interrupt_and_ask_user_tools() {
+    let mut core = RuntimeCore::new("secret".to_string());
+
+    let waiting = core
+        .handle_event(
+            Some("Bearer secret"),
+            RuntimeEvent {
+                agent: "antigravity".to_string(),
+                kind: "tool.before".to_string(),
+                tool: Some("ask_question".to_string()),
+                tool_input: None,
+                session_id: None,
+                timestamp: None,
+            },
+            100,
+        )
+        .unwrap();
+    assert_eq!(waiting.state, PetStateId::Waiting);
+    assert_eq!(core.status().messages[0].text, "Waiting for you...");
+
+    let canceled = core
+        .handle_event(
+            Some("Bearer secret"),
+            RuntimeEvent {
+                agent: "antigravity".to_string(),
+                kind: "turn.interrupt".to_string(),
+                tool: None,
+                tool_input: None,
+                session_id: None,
+                timestamp: None,
+            },
+            250,
+        )
+        .unwrap();
+    assert_eq!(canceled.state, PetStateId::Idle);
+    assert_eq!(core.status().messages[0].text, "Canceled.");
+
+    // Second unsolicited interrupt while inactive is suppressed.
+    core.handle_event(
+        Some("Bearer secret"),
+        RuntimeEvent {
+            agent: "antigravity".to_string(),
+            kind: "turn.interrupt".to_string(),
+            tool: None,
+            tool_input: None,
+            session_id: None,
+            timestamp: None,
+        },
+        300,
+    )
+    .unwrap();
+    assert_eq!(core.status().messages[0].updated_at_ms, 250);
 }
 
 #[test]
@@ -483,9 +641,9 @@ fn runtime_core_normalizes_agent_aliases_and_raw_cli_event_kinds_for_messages() 
     core.handle_event(
         Some("Bearer secret"),
         RuntimeEvent {
-            agent: "gemini".to_string(),
-            kind: "BeforeTool".to_string(),
-            tool: Some("Read".to_string()),
+            agent: "grok-build".to_string(),
+            kind: "PreToolUse".to_string(),
+            tool: Some("read_file".to_string()),
             tool_input: Some(json!({ "file_path": "/repo/src/lib.rs" })),
             session_id: None,
             timestamp: None,
@@ -496,8 +654,8 @@ fn runtime_core_normalizes_agent_aliases_and_raw_cli_event_kinds_for_messages() 
     core.handle_event(
         Some("Bearer secret"),
         RuntimeEvent {
-            agent: "gemini".to_string(),
-            kind: "BeforeAgent".to_string(),
+            agent: "grok-build".to_string(),
+            kind: "UserPromptSubmit".to_string(),
             tool: None,
             tool_input: None,
             session_id: None,
@@ -518,18 +676,18 @@ fn runtime_core_normalizes_agent_aliases_and_raw_cli_event_kinds_for_messages() 
         .iter()
         .find(|message| message.agent == "opencode")
         .unwrap();
-    let gemini = status
+    let grok = status
         .messages
         .iter()
-        .find(|message| message.agent == "gemini")
+        .find(|message| message.agent == "grok")
         .unwrap();
 
     assert_eq!(claude.display_name, "Claude Code");
     assert_eq!(claude.text, "Running pnpm build");
     assert_eq!(opencode.display_name, "OpenCode");
     assert_eq!(opencode.text, "Reading App.tsx");
-    assert_eq!(gemini.display_name, "Gemini");
-    assert_eq!(gemini.text, "Thinking...");
+    assert_eq!(grok.display_name, "Grok Build");
+    assert_eq!(grok.text, "Thinking...");
     assert_eq!(status.current_state.state, PetStateId::Jumping);
 }
 

@@ -69,6 +69,47 @@ fn thinking_uses_extended_automatic_idle_timeout() {
 }
 
 #[test]
+fn waiting_uses_extended_automatic_idle_timeout_and_preempts_on_next_event() {
+    let mut engine = EventStateEngine::new();
+
+    let waiting = engine.apply_event(event("permission.waiting", None), 2_000);
+
+    assert_eq!(waiting.state, PetStateId::Waiting);
+    assert_eq!(waiting.idle_after_ms, Some(32_000));
+    assert_eq!(engine.advance_time(20_000).state, PetStateId::Waiting);
+
+    let running = engine.apply_event(event("tool.before", Some("Bash")), 20_500);
+    assert_eq!(running.state, PetStateId::Running);
+}
+
+#[test]
+fn jumping_protects_prompt_feedback_window_before_promoting_to_thinking() {
+    let mut engine = EventStateEngine::new();
+
+    let jumped = engine.apply_event(event("user.prompt", None), 1_000);
+    assert_eq!(jumped.state, PetStateId::Jumping);
+
+    let still_jumping = engine.apply_event(event("thinking", None), 1_005);
+    assert_eq!(still_jumping.state, PetStateId::Jumping);
+    assert_eq!(engine.advance_time(1_599).state, PetStateId::Jumping);
+
+    let promoted = engine.advance_time(1_600);
+    assert_eq!(promoted.state, PetStateId::Thinking);
+    assert_eq!(promoted.idle_after_ms, Some(31_005));
+}
+
+#[test]
+fn turn_interrupt_immediately_resets_active_state_to_idle() {
+    let mut engine = EventStateEngine::new();
+
+    engine.apply_event(event("thinking", None), 1_000);
+    let interrupted = engine.apply_event(event("turn.interrupt", None), 1_050);
+
+    assert_eq!(interrupted.state, PetStateId::Idle);
+    assert_eq!(interrupted.idle_after_ms, None);
+}
+
+#[test]
 fn thinking_coalesces_an_immediate_tool_after_event() {
     let mut engine = EventStateEngine::new();
 
