@@ -2,22 +2,20 @@
 
 ## Feature Module Development
 
-Every new feature module follows the same workflow. Do not start coding on `main`.
+Develop directly in the primary workspace checkout by default. Do not create git worktrees unless explicitly requested by the user.
 
-### 1. Worktree-first
+### 1. Workspace and branch mode
 
-New feature modules must be developed in an isolated git worktree on a `feature/*` branch.
-
-- Create a worktree with a `feature/<module-name>` branch before writing any code.
-- Worktrees live under `.worktrees/` at the repository root (e.g. `.worktrees/virtual-pet-list/`). Do not place them under `.claude/worktrees/` or anywhere else.
-- Use `EnterWorktree` to create the worktree and switch into it; do not hand-craft worktrees with raw `git worktree add` unless the harness is unavailable.
-- One worktree per feature module. Do not reuse a worktree for an unrelated feature.
-- Keep the worktree and its branch after the feature is merged. Do not delete or prune them.
-- Bug fixes, doc updates, and small refactors that touch a single file may be made directly on `main` without a worktree.
+- Work directly in the current workspace checkout by default (no git worktree setup required).
+- Only create an isolated git worktree when the user explicitly requests worktree mode (for example, parallel isolated feature development).
+- When worktree mode is explicitly requested:
+  - Place worktrees under `.worktrees/` at the repository root (e.g. `.worktrees/virtual-pet-list/`), never under `.claude/worktrees/` or elsewhere.
+  - Create a `feature/<module-name>` branch per worktree and do not reuse it for unrelated features.
+  - Keep the worktree and its branch after merging unless the user asks to remove them.
 
 ### 2. Branch naming
 
-- Feature branches: `feature/<kebab-case-module-name>` (e.g. `feature/virtual-pet-list`).
+- When creating a feature branch, use `feature/<kebab-case-module-name>` (e.g. `feature/virtual-pet-list`).
 - The module name should describe the user-visible capability, not the implementation detail.
 - Do not use `feat/`, `feature_`, `dev/`, or personal-name prefixes.
 
@@ -70,7 +68,7 @@ Examples:
 
 A feature module is done only when **all** of the following hold:
 
-- [ ] Branch is `feature/<module-name>` in a dedicated worktree.
+- [ ] Developed directly in the primary checkout by default (or in `.worktrees/<module-name>` on `feature/<module-name>` only when explicitly requested).
 - [ ] Components placed flat under `src/components/` with prefix-based grouping.
 - [ ] Tauri commands wrapped in a hook, not invoked directly from components.
 - [ ] Frontend behavior covered by Playwright specs in `src/tests/`.
