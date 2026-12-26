@@ -28,28 +28,23 @@ concurrency:
 permissions:
   contents: write
 
-env:
-  # Force JavaScript actions to run on Node 24 ahead of the 2026-06-02 deprecation
-  # of Node 20. Lets us keep using pnpm/action-setup@v4 (no v5 release yet).
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
-
 jobs:
   prepare:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.resolve.outputs.version }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
         with:
           fetch-depth: 0
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v5
         with:
           version: 9
 
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@v6
         with:
-          node-version: 20
+          node-version: 24
 
       - name: Resolve version
         id: resolve
@@ -78,7 +73,7 @@ jobs:
         include:
           # macOS: `target` is the synthetic Tauri triple; `rust-targets` is what rustup
           # actually installs. The universal build lipos x86_64 + aarch64 darwin together.
-          - os: macos-14
+          - os: macos-15
             target: universal-apple-darwin
             rust-targets: aarch64-apple-darwin,x86_64-apple-darwin
             bundles: dmg
@@ -94,18 +89,18 @@ jobs:
     env:
       RESOLVED: ${{ needs.prepare.outputs.version }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
         # No `ref:` — the release tag does not exist yet. Build from current
         # main and embed the resolved version locally so the produced binaries
         # match the tag that `publish` will create.
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v5
         with:
           version: 9
 
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@v6
         with:
-          node-version: 20
+          node-version: 24
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -170,7 +165,7 @@ jobs:
           echo "Staging $SRC -> dist-release/$ASSET"
           cp "$SRC" "dist-release/$ASSET"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: ${{ matrix.asset }}
           path: dist-release/${{ matrix.asset }}
@@ -182,18 +177,18 @@ jobs:
     env:
       RESOLVED: ${{ needs.prepare.outputs.version }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
         with:
           fetch-depth: 0
           token: ${{ secrets.GITHUB_TOKEN }}
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v5
         with:
           version: 9
 
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@v6
         with:
-          node-version: 20
+          node-version: 24
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -228,7 +223,7 @@ jobs:
           git push origin HEAD:main
           git push origin "v$RESOLVED"
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           path: dist-release
           merge-multiple: true
@@ -236,7 +231,7 @@ jobs:
       - name: List downloaded artifacts
         run: ls -la dist-release
 
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           tag_name: v${{ needs.prepare.outputs.version }}
           name: v${{ needs.prepare.outputs.version }}
