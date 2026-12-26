@@ -38,6 +38,13 @@ type StartupIdentity = {
 };
 
 function prefersReducedMotion(): boolean {
+  // On Windows, WebView2 maps `SPI_GETCLIENTAREAANIMATION` ("Animate controls
+  // and elements inside windows") to `prefers-reduced-motion: reduce`. Users
+  // and Remote Desktop sessions frequently disable that OS shell flag while
+  // keeping CoPet's own `enableStartupAnimation` preference enabled.
+  if (typeof navigator !== "undefined" && /windows/i.test(navigator.userAgent)) {
+    return false;
+  }
   return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 }
 

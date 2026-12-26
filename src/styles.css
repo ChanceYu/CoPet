@@ -1150,19 +1150,19 @@ select {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .ui-drawer-overlay,
-  .ui-drawer-overlay[data-state="closed"],
-  .ui-drawer-content,
-  .ui-drawer-content[data-state="closed"] {
+  :root:not([data-platform="win"]) .ui-drawer-overlay,
+  :root:not([data-platform="win"]) .ui-drawer-overlay[data-state="closed"],
+  :root:not([data-platform="win"]) .ui-drawer-content,
+  :root:not([data-platform="win"]) .ui-drawer-content[data-state="closed"] {
     animation: none;
   }
 
-  .ui-drawer-overlay[data-state="closed"] {
+  :root:not([data-platform="win"]) .ui-drawer-overlay[data-state="closed"] {
     opacity: 0;
   }
 
-  .ui-drawer-content,
-  .ui-drawer-content[data-state="closed"] {
+  :root:not([data-platform="win"]) .ui-drawer-content,
+  :root:not([data-platform="win"]) .ui-drawer-content[data-state="closed"] {
     transform: none;
   }
 }
@@ -2284,6 +2284,11 @@ select {
     0 1px 0 hsl(0 0% 100% / 0.7) inset;
 }
 
+[data-platform="win"] .pet-card:hover,
+[data-platform="win"] .pet-card:focus-within {
+  transform: translateY(-1px);
+}
+
 @media (prefers-reduced-motion: no-preference) {
   .pet-card:hover,
   .pet-card:focus-within {
@@ -2749,24 +2754,6 @@ select {
 @keyframes spin {
   to {
     transform: rotate(360deg);
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .pet-sprite,
-  .spin,
-  .pet-emotion-loading-bubble,
-  .pet-emotion-sparkle,
-  .pet-emotion-smoke,
-  .pet-emotion-heart,
-  .pet-emotion-question-mark {
-    animation: none;
-  }
-
-  /* SMIL inside the loading-bubble SVG ignores `animation: none`, so swap
-     in a static three-dot variant under reduced-motion. */
-  .pet-emotion-loading-bubble {
-    background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 30 18'><rect x='1' y='1' width='28' height='16' rx='8' fill='%23dbeafe' stroke='%231d4ed8' stroke-width='1'/><circle cx='9' cy='9' r='2' fill='%231d4ed8'/><circle cx='15' cy='9' r='2' fill='%231d4ed8'/><circle cx='21' cy='9' r='2' fill='%231d4ed8'/></svg>");
   }
 }
 

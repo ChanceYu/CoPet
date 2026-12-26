@@ -22,23 +22,32 @@ export type UseMotionStateResult = {
   lastActivityAtMs: number;
 };
 
-const isWindows = /windows/i.test(navigator.userAgent);
+function isWindowsPlatform(): boolean {
+  return typeof navigator !== "undefined" && /windows/i.test(navigator.userAgent);
+}
+
+function pointerCoordinateX(event: { clientX: number; screenX: number }): number {
+  return event.screenX !== 0 ? event.screenX : event.clientX;
+}
 
 export function useMotionState(opts?: { onDragLand?: () => void }): UseMotionStateResult {
+  const isWindows = isWindowsPlatform();
   const [state, setState] = useState<MotionState>({ kind: "anchored" });
   const [lastActivityAtMs, setLastActivityAtMs] = useState(() => Date.now());
   const dragPointerRef = useRef<{ lastClientX: number } | null>(null);
   const nativeDragRef = useRef<{ lastX: number | null }>({ lastX: null });
   // Windows-only: programmatic drag state
+  const winDragSessionSeqRef = useRef(0);
   const winDragRef = useRef<{
-    baseX: number;
-    baseY: number;
+    session: number;
+    baseX: number | null;
+    baseY: number | null;
     accumX: number;
     accumY: number;
-    lastScreenX: number;
+    lastPointerX: number;
+    directionAnchorX: number;
   } | null>(null);
   const dragDistanceRef = useRef(0);
-  const rafRef = useRef(0);
   const onDragLandRef = useRef(opts?.onDragLand);
 
   useEffect(() => {
@@ -66,19 +75,31 @@ export function useMotionState(opts?: { onDragLand?: () => void }): UseMotionSta
   const onPointerDownWin = useCallback(
     (event: ReactPointerEvent<HTMLElement>) => {
       if (event.button !== 0) return;
-      (event.target as HTMLElement).setPointerCapture(event.pointerId);
-      void getCurrentWebviewWindow().outerPosition().then((pos) => {
-        winDragRef.current = {
-          baseX: pos.x,
-          baseY: pos.y,
-          accumX: 0,
-          accumY: 0,
-          lastScreenX: event.screenX,
-        };
-      });
+      if ((event.target as Element | null)?.closest?.("button")) return;
+      try {
+        (event.target as HTMLElement).setPointerCapture?.(event.pointerId);
+      } catch {
+        // Synthetic pointer events in tests may not have an active pointer id.
+      }
+      const session = ++winDragSessionSeqRef.current;
+      const startX = pointerCoordinateX(event);
+      winDragRef.current = {
+        session,
+        baseX: null,
+        baseY: null,
+        accumX: 0,
+        accumY: 0,
+        lastPointerX: startX,
+        directionAnchorX: startX,
+      };
       dragDistanceRef.current = 0;
-      setState({ kind: "dragging", direction: "still" });
       notifyActivity();
+      void getCurrentWebviewWindow().outerPosition().then((pos) => {
+        const current = winDragRef.current;
+        if (!current || current.session !== session) return;
+        current.baseX = pos.x;
+        current.baseY = pos.y;
+      });
     },
     [notifyActivity],
   );
@@ -118,7 +139,7 @@ export function useMotionState(opts?: { onDragLand?: () => void }): UseMotionSta
       window.removeEventListener("pointercancel", endDrag);
       window.removeEventListener("blur", endDrag);
     };
-  }, []);
+  }, [isWindows]);
 
   // ── macOS: tauri://move fallback ──
   useEffect(() => {
@@ -148,7 +169,7 @@ export function useMotionState(opts?: { onDragLand?: () => void }): UseMotionSta
       cancelled = true;
       unlisten?.();
     };
-  }, []);
+  }, [isWindows]);
 
   // ── Windows: programmatic setPosition via rAF ──
   useEffect(() => {
@@ -160,6 +181,12 @@ export function useMotionState(opts?: { onDragLand?: () => void }): UseMotionSta
       raf = 0;
       const drag = winDragRef.current;
       if (!drag) return;
+      if (drag.baseX === null || drag.baseY === null) {
+        if (drag.accumX !== 0 || drag.accumY !== 0) {
+          raf = requestAnimationFrame(flush);
+        }
+        return;
+      }
       const ax = drag.accumX;
       const ay = drag.accumY;
       if (ax === 0 && ay === 0) return;
@@ -167,29 +194,46 @@ export function useMotionState(opts?: { onDragLand?: () => void }): UseMotionSta
       drag.accumY = 0;
       drag.baseX += ax;
       drag.baseY += ay;
-      void win.setPosition(new PhysicalPosition(drag.baseX, drag.baseY));
+      void win.setPosition(
+        new PhysicalPosition(Math.round(drag.baseX), Math.round(drag.baseY)),
+      );
     };
 
     const handlePointerMove = (event: PointerEvent) => {
       const drag = winDragRef.current;
       if (!drag) return;
       const scale = window.devicePixelRatio || 1;
-      drag.accumX += event.movementX * scale;
+      const pointerX = pointerCoordinateX(event);
+      const stepDeltaX = pointerX - drag.lastPointerX;
+      drag.lastPointerX = pointerX;
+      const moveX =
+        event.screenX === 0 && event.movementX === 0
+          ? stepDeltaX
+          : event.movementX;
+      drag.accumX += moveX * scale;
       drag.accumY += event.movementY * scale;
-      const delta = event.screenX - drag.lastScreenX;
-      drag.lastScreenX = event.screenX;
-      dragDistanceRef.current += Math.abs(delta);
-      if (Math.abs(delta) >= pointerMoveJitterThreshold) {
-        setState({ kind: "dragging", direction: delta > 0 ? "right" : "left" });
+      dragDistanceRef.current += Math.abs(stepDeltaX);
+      const directionDelta = pointerX - drag.directionAnchorX;
+      if (Math.abs(directionDelta) >= pointerMoveJitterThreshold) {
+        drag.directionAnchorX = pointerX;
+        setState({
+          kind: "dragging",
+          direction: directionDelta > 0 ? "right" : "left",
+        });
       }
       if (!raf) raf = requestAnimationFrame(flush);
     };
 
     const endDrag = () => {
+      const hadActiveDrag = winDragRef.current !== null;
       const total = dragDistanceRef.current;
       dragDistanceRef.current = 0;
       winDragRef.current = null;
-      if (raf) { cancelAnimationFrame(raf); raf = 0; }
+      if (raf) {
+        cancelAnimationFrame(raf);
+        raf = 0;
+      }
+      if (!hadActiveDrag) return;
       setState({ kind: "anchored" });
       if (total >= DRAG_LAND_THRESHOLD_PX) onDragLandRef.current?.();
     };
@@ -204,7 +248,7 @@ export function useMotionState(opts?: { onDragLand?: () => void }): UseMotionSta
       window.removeEventListener("pointercancel", endDrag);
       window.removeEventListener("blur", endDrag);
     };
-  }, []);
+  }, [isWindows]);
 
   return {
     state,

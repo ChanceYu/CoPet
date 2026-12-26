@@ -508,3 +508,146 @@ test("native pet context menu action events run pet commands", async ({ browser 
     .poll(() => harness.invocations("toggle_pet_window_visibility").length)
     .toBe(1);
 });
+
+const windowsHarnessUserAgent =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36";
+
+test("Windows long-press triggers pettedSlow + heart without premature dragging state", async ({
+  browser,
+}) => {
+  const harness = await createAppHarness(browser, {
+    userAgent: windowsHarnessUserAgent,
+    state: {
+      currentPetId: copet.id,
+      pets: [copet],
+      onboardingComplete: false,
+      petInteractions: {
+        enableClickSounds: true,
+        cooldownStyle: "normal",
+        enableStartupAnimation: false,
+      },
+    },
+  });
+  const page = await harness.openPage("pet");
+  const spriteFrame = page.locator(".pet-sprite-frame");
+  const sprite = page.locator(".pet-sprite");
+
+  await expect(sprite).toHaveAttribute("data-pet-state", "idle");
+
+  await spriteFrame.dispatchEvent("pointerdown", {
+    button: 0,
+    clientX: 50,
+    clientY: 50,
+    pointerId: 1,
+    pointerType: "mouse",
+    isPrimary: true,
+    detail: 1,
+  });
+  await expect(spriteFrame).toHaveAttribute("data-dragging", "false");
+
+  await page.waitForTimeout(900);
+  await expect(sprite).toHaveAttribute("data-pet-state", "waiting");
+  await expect(spriteFrame).toHaveAttribute("data-emotion", "heart");
+
+  await page.evaluate(() => {
+    window.dispatchEvent(new PointerEvent("pointerup", { pointerId: 1 } as PointerEventInit));
+  });
+});
+
+test("Windows smooth multi-step drag triggers directional running and ignores released clicks", async ({
+  browser,
+}) => {
+  const harness = await createAppHarness(browser, {
+    userAgent: windowsHarnessUserAgent,
+    commandDelayMs: {
+      "plugin:window|outer_position": 80,
+    },
+    state: {
+      currentPetId: copet.id,
+      pets: [copet],
+      onboardingComplete: false,
+      petInteractions: {
+        enableClickSounds: true,
+        cooldownStyle: "normal",
+        enableStartupAnimation: false,
+      },
+    },
+  });
+  const page = await harness.openPage("pet");
+  const spriteFrame = page.locator(".pet-sprite-frame");
+  const sprite = page.locator(".pet-sprite");
+
+  await expect(sprite).toHaveAttribute("data-pet-state", "idle");
+
+  // Fast click that releases before async outerPosition() resolves must not
+  // leave the window stuck in dragging mode on later unpressed pointer moves.
+  await spriteFrame.dispatchEvent("pointerdown", {
+    button: 0,
+    clientX: 50,
+    clientY: 50,
+    pointerId: 1,
+    pointerType: "mouse",
+    isPrimary: true,
+    detail: 1,
+  });
+  await page.evaluate(() => {
+    window.dispatchEvent(new PointerEvent("pointerup", { pointerId: 1 } as PointerEventInit));
+  });
+  await page.waitForTimeout(120);
+  const setPositionCallsAfterClick = harness.invocations("plugin:window|set_position").length;
+
+  await page.evaluate(() => {
+    window.dispatchEvent(
+      new PointerEvent("pointermove", { clientX: 90, clientY: 50, pointerId: 1 } as PointerEventInit),
+    );
+  });
+  await expect(spriteFrame).toHaveAttribute("data-dragging", "false");
+  expect(harness.invocations("plugin:window|set_position")).toHaveLength(
+    setPositionCallsAfterClick,
+  );
+
+  // Smooth drag in sub-8px increments (3px + 3px + 3px = 9px) must accumulate
+  // past pointerMoveJitterThreshold and enter running-right.
+  await spriteFrame.dispatchEvent("pointerdown", {
+    button: 0,
+    clientX: 50,
+    clientY: 50,
+    pointerId: 2,
+    pointerType: "mouse",
+    isPrimary: true,
+    detail: 1,
+  });
+  for (const nextX of [53, 56, 59]) {
+    await page.evaluate((clientX) => {
+      window.dispatchEvent(
+        new PointerEvent("pointermove", { clientX, clientY: 50, pointerId: 2 } as PointerEventInit),
+      );
+    }, nextX);
+  }
+  await expect(spriteFrame).toHaveAttribute("data-dragging", "true");
+  await expect(sprite).toHaveAttribute("data-pet-state", "running-right");
+
+  // Sub-8px opposite jitter (-4px) stays running-right; reversal (-12px) enters running-left.
+  await page.evaluate(() => {
+    window.dispatchEvent(
+      new PointerEvent("pointermove", { clientX: 55, clientY: 50, pointerId: 2 } as PointerEventInit),
+    );
+  });
+  await expect(sprite).toHaveAttribute("data-pet-state", "running-right");
+
+  await page.evaluate(() => {
+    window.dispatchEvent(
+      new PointerEvent("pointermove", { clientX: 47, clientY: 50, pointerId: 2 } as PointerEventInit),
+    );
+  });
+  await expect(sprite).toHaveAttribute("data-pet-state", "running-left");
+
+  await expect
+    .poll(() => harness.invocations("plugin:window|set_position").length)
+    .toBeGreaterThan(setPositionCallsAfterClick);
+
+  await page.evaluate(() => {
+    window.dispatchEvent(new PointerEvent("pointerup", { pointerId: 2 } as PointerEventInit));
+  });
+  await expect(spriteFrame).toHaveAttribute("data-dragging", "false");
+});

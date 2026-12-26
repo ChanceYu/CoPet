@@ -560,3 +560,74 @@ test("reduced motion skips startup animation and shows messages immediately", as
     },
   ]);
 });
+
+const windowsHarnessUserAgent =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36";
+
+test("Windows runs startup animation when enabled even if OS reports reduced motion", async ({
+  browser,
+}) => {
+  const harness = await createAppHarness(browser, {
+    reducedMotion: "reduce",
+    userAgent: windowsHarnessUserAgent,
+    commandDelayMs: {
+      run_pet_startup_window_animation: 150,
+    },
+    runtimeStatus: runtimeWithMessage(),
+    state: {
+      currentPetId: copet.id,
+      pets: [copet],
+      onboardingComplete: false,
+    },
+  });
+  const page = await harness.openPage("pet");
+  const sprite = page.locator(".pet-sprite");
+  const spriteFrame = page.locator(".pet-sprite-frame");
+
+  await expect(sprite).toHaveAttribute("data-pet-state", "running-left");
+  await expect(page.getByTestId("pet-agent-message")).toHaveCount(0);
+  await expect
+    .poll(() => harness.invocations("run_pet_startup_window_animation"))
+    .toEqual([
+      {
+        command: "run_pet_startup_window_animation",
+        args: { durationMs: petStartupAnimationConfig.enterDurationMs },
+      },
+    ]);
+
+  await expect(sprite).toHaveAttribute("data-pet-state", "waiting");
+  await expect(spriteFrame).toHaveAttribute("data-emotion", "heart");
+});
+
+test("Windows skips startup animation when enableStartupAnimation preference is false", async ({
+  browser,
+}) => {
+  const harness = await createAppHarness(browser, {
+    reducedMotion: "reduce",
+    userAgent: windowsHarnessUserAgent,
+    runtimeStatus: runtimeWithMessage(),
+    state: {
+      currentPetId: copet.id,
+      pets: [copet],
+      onboardingComplete: false,
+      petInteractions: {
+        enableClickSounds: true,
+        cooldownStyle: "normal",
+        enableStartupAnimation: false,
+      },
+    },
+  });
+  const page = await harness.openPage("pet");
+
+  await expect(page.getByTestId("pet-agent-message")).toHaveText("Reading App.tsx");
+  await expect(page.locator(".pet-sprite")).toHaveAttribute(
+    "data-pet-state",
+    "running",
+  );
+  expect(harness.invocations("run_pet_startup_window_animation")).toEqual([
+    {
+      command: "run_pet_startup_window_animation",
+      args: { durationMs: 0 },
+    },
+  ]);
+});
