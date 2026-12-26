@@ -878,6 +878,13 @@ export async function createAppHarness(browser: Browser, options: AppHarnessOpti
         ),
       );
     },
+    emitAppStateUpdate: async (targetPage: Page, payload: AppState) => {
+      state = payload;
+      await targetPage.evaluate(
+        ({ event, payload: data }) => window.__copetTestEmit(event, data),
+        { event: appStateChangedEvent, payload },
+      );
+    },
     emitRuntimeUpdate,
     invocations: (command: string) => calls.filter((call) => call.command === command),
     listenerCount: (page: Page, event: string) =>

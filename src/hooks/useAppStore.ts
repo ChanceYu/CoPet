@@ -141,34 +141,9 @@ export function useAppSlice<T>(selector: (s: AppStoreSnapshot) => T): T {
 export function useBootstrapAppStore(): void {
   useEffect(() => {
     let cancelled = false;
+    let receivedAppStateEvent = false;
+    let receivedRuntimeEvent = false;
     const unlistens: Array<() => void> = [];
-
-    void (async () => {
-      try {
-        const [app, runtime] = await Promise.all([
-          invoke<AppState>("get_app_state"),
-          invoke<RuntimeStatus>("get_runtime_status"),
-        ]);
-        if (cancelled) return;
-        appStore.patch({
-          loadStatus: "ready",
-          loadError: null,
-          appState: app,
-          petState: runtime.currentState.state,
-          agentMessages: runtime.messages,
-        });
-        copetDevLog("frontend.snapshot.loaded", {
-          currentState: runtime.currentState,
-          messages: runtime.messages,
-        });
-      } catch (error) {
-        if (cancelled) return;
-        appStore.patch({
-          loadStatus: "error",
-          loadError: error instanceof Error ? error.message : String(error),
-        });
-      }
-    })();
 
     const win = getCurrentWebviewWindow();
 
@@ -192,6 +167,7 @@ export function useBootstrapAppStore(): void {
     };
 
     subscribe<RuntimeUpdate>("pet-state-changed", (payload) => {
+      receivedRuntimeEvent = true;
       copetDevLog("frontend.event.pet-state-changed", {
         currentState: payload.currentState,
         messages: payload.messages,
@@ -207,12 +183,62 @@ export function useBootstrapAppStore(): void {
       if (!shouldApplyIncomingAppState(payload)) {
         return;
       }
+      receivedAppStateEvent = true;
       appStore.patch({ appState: payload });
     });
 
     subscribe<boolean>(PET_WINDOW_VISIBILITY_CHANGED_EVENT, (payload) => {
       appStore.patch({ petVisible: payload, petVisibleLoaded: true });
     });
+
+    void (async () => {
+      try {
+        const [app, runtime] = await Promise.all([
+          invoke<AppState>("get_app_state"),
+          invoke<RuntimeStatus>("get_runtime_status"),
+        ]);
+        if (cancelled) return;
+        const snapshot = appStore.get();
+        const preserveEventAppState =
+          receivedAppStateEvent &&
+          snapshot.appState !== null &&
+          (snapshot.appState.pets.length > 0 || app.pets.length === 0);
+        const nextAppState = preserveEventAppState
+          ? snapshot.appState
+          : shouldApplyIncomingAppState(app)
+            ? app
+            : (snapshot.appState ?? app);
+        appStore.patch({
+          loadStatus: "ready",
+          loadError: null,
+          appState: nextAppState,
+          petState: receivedRuntimeEvent
+            ? snapshot.petState
+            : runtime.currentState.state,
+          agentMessages: receivedRuntimeEvent
+            ? snapshot.agentMessages
+            : runtime.messages,
+        });
+        copetDevLog("frontend.snapshot.loaded", {
+          currentState: runtime.currentState,
+          messages: runtime.messages,
+        });
+      } catch (error) {
+        if (cancelled) return;
+        const snapshot = appStore.get();
+        if (receivedAppStateEvent && snapshot.appState !== null) {
+          appStore.patch({
+            loadStatus: "ready",
+            loadError: null,
+          });
+          return;
+        }
+        appStore.patch({
+          loadStatus: "error",
+          loadError: error instanceof Error ? error.message : String(error),
+        });
+      }
+    })();
 
     return () => {
       cancelled = true;

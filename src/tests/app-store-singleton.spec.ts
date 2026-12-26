@@ -140,3 +140,70 @@ test("app harness commit import preserves selected pet and reports missing previ
     }),
   });
 });
+
+test("in-flight stale empty get_app_state does not overwrite populated copet-app-state-changed event", async ({
+  browser,
+}) => {
+  const harness = await createAppHarness(browser, {
+    commandDelayMs: { get_app_state: 200 },
+    commandResults: {
+      get_app_state: {
+        currentPetId: copet.id,
+        pets: [],
+        onboardingComplete: false,
+      },
+    },
+    state: {
+      currentPetId: copet.id,
+      pets: [],
+      onboardingComplete: false,
+    },
+  });
+
+  const page = await harness.openPage("pet");
+  await expect
+    .poll(() => harness.listenerCount(page, "copet-app-state-changed"))
+    .toBeGreaterThan(0);
+
+  await harness.emitAppStateUpdate(page, {
+    currentPetId: copet.id,
+    pets: [copet],
+    onboardingComplete: false,
+  });
+
+  // Wait past the delayed stale get_app_state resolution and verify the
+  // populated pet remains visible rather than being overwritten by `pets: []`.
+  await page.waitForTimeout(300);
+  await expect(page.getByRole("img", { name: "CoPet" })).toBeVisible();
+});
+
+test("empty initial pet list skips window collapse and renders pet when copet-app-state-changed arrives", async ({
+  browser,
+}) => {
+  const harness = await createAppHarness(browser, {
+    state: {
+      currentPetId: copet.id,
+      pets: [],
+      onboardingComplete: false,
+    },
+  });
+
+  const page = await harness.openPage("pet");
+  await expect
+    .poll(() => harness.invocations("get_app_state").length)
+    .toBe(2);
+  await page.waitForTimeout(50);
+
+  expect(harness.invocations("plugin:window|set_size")).toHaveLength(0);
+
+  await harness.emitAppStateUpdate(page, {
+    currentPetId: copet.id,
+    pets: [copet],
+    onboardingComplete: false,
+  });
+
+  await expect(page.getByRole("img", { name: "CoPet" })).toBeVisible();
+  await expect
+    .poll(() => harness.invocations("plugin:window|set_size").length)
+    .toBeGreaterThan(0);
+});

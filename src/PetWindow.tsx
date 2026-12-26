@@ -258,7 +258,10 @@ export function PetWindow() {
   ]);
 
   useEffect(() => {
-    if (startup.hideMessages) {
+    if (
+      startup.hideMessages ||
+      (!selectedPet && displayedAgentMessages.length === 0)
+    ) {
       return;
     }
 
@@ -316,7 +319,11 @@ export function PetWindow() {
     }
     let frameId: number | null = null;
     const observer = new ResizeObserver(() => {
-      if (sliderDraggingRef.current || initialContentResizePendingRef.current) {
+      if (
+        sliderDraggingRef.current ||
+        initialContentResizePendingRef.current ||
+        stackNode.childElementCount === 0
+      ) {
         return;
       }
       if (frameId !== null) {
