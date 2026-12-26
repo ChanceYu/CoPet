@@ -1,5 +1,7 @@
 use super::helpers::{
-    copet_test_binary, manager_with_fake_agent_names, manager_with_fake_agents, read_json,
+    copet_test_binary, decoded_hook_command, manager_with_fake_agent_names,
+    manager_with_fake_agents, normalize_stdout, platform_helper_name, platform_helper_rel_path,
+    read_json, shell_command,
 };
 use copet_lib::agents::AgentManager;
 use serde_json::json;
@@ -7,7 +9,7 @@ use std::{
     fs,
     io::{Read, Write},
     net::TcpListener,
-    process::{Command, Stdio},
+    process::Stdio,
     sync::mpsc,
     time::{Duration, Instant},
 };
@@ -64,8 +66,9 @@ fn cursor_install_merges_user_hooks_with_fail_open_v2_entries() {
                     && entry["timeout"] == 3
                     && entry["failClosed"] == false
                     && entry["command"].as_str().is_some_and(|command| {
-                        command.contains("copet-hook.sh")
-                            && command.contains(&format!(" cursor {event}"))
+                        let decoded = decoded_hook_command(command);
+                        decoded.contains(platform_helper_name())
+                            && decoded.contains(&format!(" cursor {event}"))
                     })
             }),
             "{event} missing CoPet hook"
@@ -109,8 +112,9 @@ fn cursor_install_is_idempotent_and_repair_keeps_one_copet_entry_per_event() {
             .iter()
             .filter(|entry| {
                 entry["command"].as_str().is_some_and(|command| {
-                    command.contains("copet-hook.sh")
-                        && command.contains(&format!(" cursor {event}"))
+                    let decoded = decoded_hook_command(command);
+                    decoded.contains(platform_helper_name())
+                        && decoded.contains(&format!(" cursor {event}"))
                 })
             })
             .count();
@@ -157,7 +161,8 @@ fn assert_cursor_install_detection_for_root_dir_name(root_dir_name: &str) {
     assert!(!uninstalled.adapter.installed);
 
     let hooks = read_json(home.join(".cursor/hooks.json"));
-    assert!(!hooks.to_string().contains("copet-hook.sh"));
+    assert!(!hooks.to_string().contains("copet-hook"));
+    assert!(!hooks.to_string().contains("-EncodedCommand "));
 }
 
 #[test]
@@ -180,19 +185,24 @@ fn cursor_stale_helper_path_is_reported_unhealthy_and_repair_fixes_it() {
     assert!(repaired.adapter.healthy);
 
     let hooks = read_json(home.join(".cursor/hooks.json"));
-    let serialized = hooks.to_string();
-    assert!(serialized.contains(
+    let decoded_commands: Vec<String> = hooks["hooks"]["preToolUse"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry["command"].as_str().map(decoded_hook_command))
+        .collect();
+    assert!(decoded_commands.iter().any(|cmd| cmd.contains(
         &current_root
-            .join("hooks/copet-hook.sh")
+            .join(platform_helper_rel_path())
             .to_string_lossy()
             .to_string()
-    ));
-    assert!(!serialized.contains(
+    )));
+    assert!(decoded_commands.iter().all(|cmd| !cmd.contains(
         &stale_root
-            .join("hooks/copet-hook.sh")
+            .join(platform_helper_rel_path())
             .to_string_lossy()
             .to_string()
-    ));
+    )));
 }
 
 #[test]
@@ -280,12 +290,11 @@ fn cursor_before_submit_prompt_outputs_continue_when_helper_is_missing() {
     let manager = manager_with_fake_agents(&root, &home);
 
     manager.install("cursor").unwrap();
-    fs::remove_file(root.join("hooks/copet-hook.sh")).unwrap();
+    fs::remove_file(root.join(platform_helper_rel_path())).unwrap();
 
     let hooks = read_json(home.join(".cursor/hooks.json"));
     let command = copet_command(&hooks, "beforeSubmitPrompt");
-    let output = Command::new("sh")
-        .args(["-c", command])
+    let output = shell_command(command)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -294,10 +303,7 @@ fn cursor_before_submit_prompt_outputs_continue_when_helper_is_missing() {
         .unwrap();
 
     assert!(output.status.success());
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
-        "{\"continue\":true}\n"
-    );
+    assert_eq!(normalize_stdout(&output.stdout), "{\"continue\":true}\n");
 }
 
 #[test]
@@ -354,8 +360,7 @@ fn cursor_post_tool_use_failure_posts_non_terminal_tool_failure() {
 
     let hooks = read_json(home.join(".cursor/hooks.json"));
     let command = copet_command(&hooks, "postToolUseFailure");
-    let mut child = Command::new("sh")
-        .args(["-c", command])
+    let mut child = shell_command(command)
         .env("COPET_RUNTIME_DIR", &runtime)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -372,7 +377,7 @@ fn cursor_post_tool_use_failure_posts_non_terminal_tool_failure() {
         .unwrap();
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success());
-    assert_eq!(String::from_utf8_lossy(&output.stdout), "{}\n");
+    assert_eq!(normalize_stdout(&output.stdout), "{}\n");
 
     let request = receiver
         .recv_timeout(Duration::from_secs(4))
@@ -391,7 +396,7 @@ fn copet_command<'a>(hooks: &'a serde_json::Value, event: &str) -> &'a str {
         .find_map(|entry| {
             entry["command"]
                 .as_str()
-                .filter(|command| command.contains("copet-hook.sh"))
+                .filter(|command| decoded_hook_command(command).contains(platform_helper_name()))
         })
         .unwrap()
 }

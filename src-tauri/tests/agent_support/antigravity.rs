@@ -1,12 +1,13 @@
 use super::helpers::{
-    copet_test_binary, manager_with_fake_agent_names, manager_with_fake_agents, read_json,
+    copet_test_binary, decoded_hook_command, direct_helper_command, manager_with_fake_agent_names,
+    manager_with_fake_agents, normalize_stdout, platform_helper_rel_path, read_json, shell_command,
 };
 use copet_lib::agents::AgentManager;
 use std::{
     fs,
     io::{Read, Write},
     net::TcpListener,
-    process::{Command, Stdio},
+    process::Stdio,
     sync::{mpsc, Mutex},
     time::{Duration, Instant},
 };
@@ -34,24 +35,28 @@ fn antigravity_install_writes_v2_global_hooks_entry() {
     );
     assert_eq!(copet["enabled"], true);
     assert!(copet.get("PostInvocation").is_none());
-    assert!(copet["PreInvocation"][0]["command"]
-        .as_str()
-        .unwrap()
-        .contains("antigravity PreInvocation"));
+    assert!(
+        decoded_hook_command(copet["PreInvocation"][0]["command"].as_str().unwrap())
+            .contains("antigravity PreInvocation")
+    );
     assert_eq!(copet["PreToolUse"][0]["matcher"].as_str().unwrap(), "*");
     assert_eq!(copet["PostToolUse"][0]["matcher"].as_str().unwrap(), "*");
-    assert!(copet["PreToolUse"][0]["hooks"][0]["command"]
-        .as_str()
-        .unwrap()
-        .contains("antigravity PreToolUse"));
-    assert!(copet["PostToolUse"][0]["hooks"][0]["command"]
-        .as_str()
-        .unwrap()
-        .contains("antigravity PostToolUse"));
-    assert!(copet["Stop"][0]["command"]
-        .as_str()
-        .unwrap()
-        .contains("antigravity Stop"));
+    assert!(decoded_hook_command(
+        copet["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+    )
+    .contains("antigravity PreToolUse"));
+    assert!(decoded_hook_command(
+        copet["PostToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+    )
+    .contains("antigravity PostToolUse"));
+    assert!(
+        decoded_hook_command(copet["Stop"][0]["command"].as_str().unwrap())
+            .contains("antigravity Stop")
+    );
 }
 
 #[test]
@@ -233,7 +238,7 @@ fn antigravity_stop_and_pre_tool_commands_allow_when_helper_is_missing() {
     let manager = manager_with_fake_agents(&root, &home);
 
     manager.install("antigravity").unwrap();
-    fs::remove_file(root.join("hooks/copet-hook.sh")).unwrap();
+    fs::remove_file(root.join(platform_helper_rel_path())).unwrap();
 
     let hooks = read_json(home.join(".gemini/config/hooks.json"));
     for command in [
@@ -244,8 +249,7 @@ fn antigravity_stop_and_pre_tool_commands_allow_when_helper_is_missing() {
             .as_str()
             .unwrap(),
     ] {
-        let output = Command::new("sh")
-            .args(["-c", command])
+        let output = shell_command(command)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -255,7 +259,7 @@ fn antigravity_stop_and_pre_tool_commands_allow_when_helper_is_missing() {
 
         assert!(output.status.success());
         assert_eq!(
-            String::from_utf8_lossy(&output.stdout),
+            normalize_stdout(&output.stdout),
             "{\"decision\":\"allow\"}\n"
         );
     }
@@ -315,9 +319,7 @@ fn antigravity_shim_extracts_tool_call_details_from_official_payload() {
         }
     });
 
-    let helper = root.join("hooks/copet-hook.sh");
-    let mut child = Command::new(helper)
-        .args(["antigravity", "PreToolUse"])
+    let mut child = direct_helper_command(&root, &["antigravity", "PreToolUse"])
         .env("COPET_RUNTIME_DIR", &runtime)
         .env("HTTP_PROXY", "http://127.0.0.1:9")
         .env("HTTPS_PROXY", "http://127.0.0.1:9")
@@ -352,7 +354,7 @@ fn antigravity_shim_extracts_tool_call_details_from_official_payload() {
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success());
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
+        normalize_stdout(&output.stdout),
         "{\"decision\":\"allow\"}\n"
     );
 
@@ -377,9 +379,7 @@ fn antigravity_helper_allows_stop_when_runtime_is_unavailable() {
 
     manager.install("antigravity").unwrap();
 
-    let helper = root.join("hooks/copet-hook.sh");
-    let output = Command::new(helper)
-        .args(["antigravity", "Stop"])
+    let output = direct_helper_command(&root, &["antigravity", "Stop"])
         .env("COPET_RUNTIME_DIR", temp.path().join("missing-runtime"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -390,7 +390,7 @@ fn antigravity_helper_allows_stop_when_runtime_is_unavailable() {
 
     assert!(output.status.success());
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
+        normalize_stdout(&output.stdout),
         "{\"decision\":\"allow\"}\n"
     );
 }
@@ -463,4 +463,87 @@ fn antigravity_syncs_t3_code_isolated_acp_profiles_on_install_startup_repair_and
     assert!(read_json(&custom_t3_hooks)
         .get("copet-antigravity")
         .is_none());
+}
+
+#[test]
+fn windows_powershell_encoded_command_survives_go_cmd_c_escaping_and_upgrades_issue_3_configs() {
+    use copet_lib::agents::{
+        decode_windows_powershell_encoded_command, windows_powershell_encoded_hook_command,
+        WINDOWS_ENCODED_PS1_PREFIX,
+    };
+    use std::path::Path;
+
+    // 1. Complex Windows path with spaces, apostrophes, ampersands, parentheses, and CJK chars.
+    let ps1_path =
+        Path::new(r"C:\Users\John O'Connor & Sons (Admin) 陈\.copet\hooks\copet-hook.ps1");
+    let cmd = windows_powershell_encoded_hook_command("antigravity", ps1_path, "PreToolUse");
+
+    assert!(cmd.starts_with(WINDOWS_ENCODED_PS1_PREFIX));
+    // Zero quotes or cmd.exe/PowerShell metacharacters -> Go `syscall.EscapeArg` for
+    // `exec.Command("cmd", "/c", cmd)` never injects `\"` (GitHub Issue #3 root cause).
+    assert!(
+        !cmd.chars().any(|c| matches!(
+            c,
+            '"' | '\'' | '&' | '|' | '<' | '>' | '(' | ')' | ';' | '%' | '!' | '$' | '`'
+        )),
+        "encoded Windows command must be completely free of quotes and shell metacharacters: {cmd}"
+    );
+
+    // Simulate Go's `syscall.EscapeArg(cmd)` followed by `cmd.exe /c` Rule 2 outer-quote stripping.
+    let go_escaped = format!("\"{}\"", cmd.replace('"', "\\\""));
+    let cmd_exe_stripped = go_escaped
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap();
+    assert_eq!(cmd_exe_stripped, cmd);
+
+    let decoded = decode_windows_powershell_encoded_command(cmd_exe_stripped).unwrap();
+    assert_eq!(
+        decoded,
+        r#"if (Test-Path -LiteralPath 'C:\Users\John O''Connor & Sons (Admin) 陈\.copet\hooks\copet-hook.ps1') { & 'C:\Users\John O''Connor & Sons (Admin) 陈\.copet\hooks\copet-hook.ps1' antigravity PreToolUse } else { [Console]::Out.WriteLine('{"decision":"allow"}') }"#
+    );
+
+    // 2. Verify legacy Windows 0.1.11 `.sh`, `.cmd`, and Issue #3 manual `-File` workarounds
+    //    are all recognized as CoPet-owned, marked unhealthy, and seamlessly upgraded on startup.
+    for legacy_command in [
+        r#"if [ -f 'C:\Users\elu\.copet\hooks\copet-hook.sh' ]; then 'C:\Users\elu\.copet\hooks\copet-hook.sh' antigravity tool.before; else printf '%s\n' '{"decision":"allow"}'; fi"#,
+        r#"if exist "C:\Users\elu\.copet\hooks\copet-hook.cmd" ("C:\Users\elu\.copet\hooks\copet-hook.cmd" antigravity PreToolUse) else (echo {"decision":"allow"})"#,
+        r#"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\Users\elu\.copet\hooks\copet-hook.ps1 antigravity tool.before"#,
+        r#"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\Users\John Doe\.copet\hooks\copet-hook.ps1" antigravity PreToolUse"#,
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let root = temp.path().join(".copet");
+        let hooks_path = home.join(".gemini/config/hooks.json");
+        fs::create_dir_all(hooks_path.parent().unwrap()).unwrap();
+        fs::write(
+            &hooks_path,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "copet-antigravity": {
+                    "enabled": true,
+                    "PreToolUse": [{
+                        "matcher": "*",
+                        "hooks": [{ "type": "command", "command": legacy_command, "timeout": 3 }]
+                    }]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let manager = manager_with_fake_agents(&root, &home);
+        let status = manager.inspect("antigravity").unwrap();
+        assert!(
+            status.installed,
+            "legacy Windows command must be recognized as CoPet-owned: {legacy_command}"
+        );
+        assert!(
+            !status.healthy,
+            "legacy Windows command must be flagged unhealthy for upgrade: {legacy_command}"
+        );
+
+        manager.sync_installed_agents_on_startup();
+        let healed = manager.inspect("antigravity").unwrap();
+        assert!(healed.installed && healed.healthy);
+    }
 }

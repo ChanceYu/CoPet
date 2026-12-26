@@ -3,10 +3,7 @@ use super::helpers::{
     with_cleared_copilot_home, with_cleared_grok_home, with_opencode_config_dir,
 };
 use copet_lib::{agents::AgentManager, config_store::ConfigStore, run_agent_auto_install_once};
-use std::{
-    fs,
-    process::{Command, Stdio},
-};
+use std::{fs, process::Stdio};
 
 #[test]
 fn list_exposes_each_platform_adapter() {
@@ -135,35 +132,51 @@ fn assert_adapter_config_contains_marker(
     home: &std::path::Path,
     opencode_config_dir: &std::path::Path,
 ) {
+    let expected_platform_marker = if cfg!(windows) {
+        "-EncodedCommand "
+    } else {
+        "copet-hook.sh"
+    };
+
     match adapter_id {
         "codex" => {
             let value = read_json(home.join(".codex/hooks.json"));
-            assert!(value.to_string().contains("copet-hook.sh"));
-            assert!(value.to_string().contains("copet-hook.cmd"));
-            assert!(value.to_string().contains("codex"));
+            let serialized = value.to_string();
+            assert!(serialized.contains("copet-hook.sh"));
+            assert!(serialized.contains("-EncodedCommand "));
+            assert!(serialized.contains("codex"));
             let config = fs::read_to_string(home.join(".codex/config.toml")).unwrap();
             assert!(config.contains("hooks = true"));
         }
         "cursor" => {
             let value = read_json(home.join(".cursor/hooks.json"));
-            assert!(value.to_string().contains("copet-hook.sh"));
-            assert!(value.to_string().contains("cursor"));
+            let serialized = value.to_string();
+            assert!(serialized.contains(expected_platform_marker));
+            if !cfg!(windows) {
+                assert!(serialized.contains("cursor"));
+            }
         }
         "claude-code" => {
             let value = read_json(home.join(".claude/settings.json"));
-            assert!(value.to_string().contains("copet-hook.sh"));
-            assert!(value.to_string().contains("claude-code"));
+            let serialized = value.to_string();
+            assert!(serialized.contains(expected_platform_marker));
+            if !cfg!(windows) {
+                assert!(serialized.contains("claude-code"));
+            }
         }
         "grok" => {
             let value = read_json(home.join(".grok/hooks/copet.json"));
-            assert!(value.to_string().contains("copet-hook.sh"));
-            assert!(value.to_string().contains("grok"));
+            let serialized = value.to_string();
+            assert!(serialized.contains(expected_platform_marker));
+            if !cfg!(windows) {
+                assert!(serialized.contains("grok"));
+            }
         }
         "antigravity" => {
             let value = read_json(home.join(".gemini/config/hooks.json"));
-            assert!(value.to_string().contains("copet-hook.sh"));
-            assert!(value.to_string().contains("antigravity"));
-            assert!(value.to_string().contains("copet-antigravity"));
+            let serialized = value.to_string();
+            assert!(serialized.contains(expected_platform_marker));
+            assert!(serialized.contains("copet-antigravity"));
         }
         "opencode" => {
             let content =
@@ -213,7 +226,8 @@ fn assert_adapter_config_does_not_contain_marker(
 
 fn assert_json_file_lacks_marker(path: impl AsRef<std::path::Path>) {
     let content = fs::read_to_string(path).unwrap_or_default();
-    assert!(!content.contains("copet-hook.sh"));
+    assert!(!content.contains("copet-hook"));
+    assert!(!content.contains("-EncodedCommand "));
 }
 
 #[test]
@@ -523,7 +537,6 @@ fn shim_gracefully_falls_back_when_copet_binary_is_missing() {
 
     manager.install("antigravity").unwrap();
 
-    let shim = root.join("hooks/copet-hook.sh");
     for (agent, cli_event, expected) in [
         ("antigravity", "PreToolUse", "{\"decision\":\"allow\"}\n"),
         ("antigravity", "Stop", "{\"decision\":\"allow\"}\n"),
@@ -531,8 +544,7 @@ fn shim_gracefully_falls_back_when_copet_binary_is_missing() {
         ("cursor", "beforeSubmitPrompt", "{\"continue\":true}\n"),
         ("codex", "PreToolUse", "{}\n"),
     ] {
-        let output = Command::new(&shim)
-            .args([agent, cli_event])
+        let output = super::helpers::direct_helper_command(&root, &[agent, cli_event])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -540,7 +552,7 @@ fn shim_gracefully_falls_back_when_copet_binary_is_missing() {
             .wait_with_output()
             .unwrap();
         assert!(output.status.success(), "{agent} {cli_event} must exit 0");
-        assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+        assert_eq!(super::helpers::normalize_stdout(&output.stdout), expected);
     }
 }
 

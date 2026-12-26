@@ -1,6 +1,7 @@
 use super::helpers::{
-    manager_with_fake_agent_names, manager_with_fake_agents, read_json, with_cleared_copilot_home,
-    with_copilot_home, with_empty_copilot_home,
+    manager_with_fake_agent_names, manager_with_fake_agents, normalize_stdout,
+    platform_helper_rel_path, read_json, with_cleared_copilot_home, with_copilot_home,
+    with_empty_copilot_home,
 };
 use copet_lib::agents::AgentManager;
 use serde_json::Value;
@@ -112,14 +113,10 @@ fn copilot_agent_stop_bash_command_outputs_empty_json_when_helper_is_missing() {
         let manager = manager_with_fake_agents(&root, &home);
 
         manager.install("copilot").unwrap();
-        fs::remove_file(root.join("hooks/copet-hook.sh")).unwrap();
+        fs::remove_file(root.join(platform_helper_rel_path())).unwrap();
 
         let hooks = read_json(home.join(".copilot/hooks/copet.json"));
-        let command = single_event_hook(&hooks, "agentStop")["bash"]
-            .as_str()
-            .unwrap();
-        let output = Command::new("bash")
-            .args(["-c", command])
+        let output = copilot_platform_hook_command(&single_event_hook(&hooks, "agentStop"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -128,7 +125,7 @@ fn copilot_agent_stop_bash_command_outputs_empty_json_when_helper_is_missing() {
             .unwrap();
 
         assert!(output.status.success());
-        assert_eq!(String::from_utf8_lossy(&output.stdout), "{}\n");
+        assert_eq!(normalize_stdout(&output.stdout), "{}\n");
     });
 }
 
@@ -187,11 +184,7 @@ fn copilot_pre_tool_command_parses_stringified_and_object_tool_args() {
         });
 
         let hooks = read_json(home.join(".copilot/hooks/copet.json"));
-        let command = single_event_hook(&hooks, "preToolUse")["bash"]
-            .as_str()
-            .unwrap();
-        let mut child = Command::new("bash")
-            .args(["-c", command])
+        let mut child = copilot_platform_hook_command(&single_event_hook(&hooks, "preToolUse"))
             .env("COPET_RUNTIME_DIR", &runtime)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -208,7 +201,7 @@ fn copilot_pre_tool_command_parses_stringified_and_object_tool_args() {
             .unwrap();
         let output = child.wait_with_output().unwrap();
         assert!(output.status.success());
-        assert_eq!(String::from_utf8_lossy(&output.stdout), "{}\n");
+        assert_eq!(normalize_stdout(&output.stdout), "{}\n");
 
         let request = receiver
             .recv_timeout(Duration::from_secs(4))
@@ -339,4 +332,28 @@ fn single_event_hook<'a>(hooks: &'a Value, event: &str) -> &'a Value {
     let entries = hooks["hooks"][event].as_array().unwrap();
     assert_eq!(entries.len(), 1, "{event} should have one CoPet hook");
     &entries[0]
+}
+
+fn copilot_platform_hook_command(hook_entry: &Value) -> Command {
+    #[cfg(windows)]
+    {
+        let script = hook_entry["powershell"].as_str().unwrap();
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            script,
+        ]);
+        cmd
+    }
+    #[cfg(not(windows))]
+    {
+        let script = hook_entry["bash"].as_str().unwrap();
+        let mut cmd = Command::new("bash");
+        cmd.args(["-c", script]);
+        cmd
+    }
 }

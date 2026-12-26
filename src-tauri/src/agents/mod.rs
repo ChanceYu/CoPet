@@ -14,6 +14,8 @@ pub(crate) const GROK_T3_BRIDGE_ADAPTER_ID: &str = "grok-t3";
 pub(crate) const HELPER_NAME: &str = "copet-hook.sh";
 pub(crate) const HELPER_CMD_NAME: &str = "copet-hook.cmd";
 pub(crate) const HELPER_PS1_NAME: &str = "copet-hook.ps1";
+pub const WINDOWS_ENCODED_PS1_PREFIX: &str =
+    "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ";
 const MAX_BACKUPS_PER_ADAPTER: usize = 5;
 static NEXT_BACKUP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -356,7 +358,7 @@ impl AgentManager {
     pub(crate) fn expected_command_helper_path(&self) -> PathBuf {
         #[cfg(windows)]
         {
-            self.helper_cmd_path()
+            self.helper_ps1_path()
         }
         #[cfg(not(windows))]
         {
@@ -667,22 +669,24 @@ fn handler_matches_spec(
             .get("command")
             .and_then(Value::as_str)
             .is_some_and(|cmd| {
-                matches_expected_copet_command(
+                matches_expected_copet_command_with_format(
                     cmd,
                     adapter_id,
                     event.cli_event,
                     &manager.helper_path(),
+                    CopetCommandFormat::UnixSh,
                 )
             });
         let win_ok = handler
             .get("commandWindows")
             .and_then(Value::as_str)
             .is_some_and(|cmd| {
-                matches_expected_copet_command(
+                matches_expected_copet_command_with_format(
                     cmd,
                     adapter_id,
                     event.cli_event,
-                    &manager.helper_cmd_path(),
+                    &manager.helper_ps1_path(),
+                    CopetCommandFormat::WindowsEncodedPowerShell,
                 )
             });
         cmd_ok && win_ok
@@ -756,9 +760,9 @@ fn merge_hook_entries(
             );
             handler.insert(
                 "commandWindows".to_string(),
-                json!(windows_cmd_hook_command(
+                json!(windows_powershell_encoded_hook_command(
                     adapter_id,
-                    &manager.helper_cmd_path(),
+                    &manager.helper_ps1_path(),
                     event.cli_event
                 )),
             );
@@ -815,11 +819,32 @@ pub(crate) fn remove_copet_hooks(value: &mut Value, adapter_id: &str) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CopetCommandFormat {
+    UnixSh,
+    WindowsEncodedPowerShell,
+    PowerShellInline,
+    WindowsCmd,
+    WindowsFilePowerShell,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ParsedCopetCommand {
     pub helper_path: String,
     pub adapter_id: String,
     pub event_arg: String,
+    pub format: CopetCommandFormat,
+}
+
+fn expected_platform_command_format() -> CopetCommandFormat {
+    #[cfg(windows)]
+    {
+        CopetCommandFormat::WindowsEncodedPowerShell
+    }
+    #[cfg(not(windows))]
+    {
+        CopetCommandFormat::UnixSh
+    }
 }
 
 pub(crate) fn is_copet_command_for_adapter(command: &str, expected_adapter_id: &str) -> bool {
@@ -832,8 +857,25 @@ pub(crate) fn matches_expected_copet_command(
     expected_cli_event: &str,
     expected_helper_path: &Path,
 ) -> bool {
+    matches_expected_copet_command_with_format(
+        command,
+        expected_adapter_id,
+        expected_cli_event,
+        expected_helper_path,
+        expected_platform_command_format(),
+    )
+}
+
+pub(crate) fn matches_expected_copet_command_with_format(
+    command: &str,
+    expected_adapter_id: &str,
+    expected_cli_event: &str,
+    expected_helper_path: &Path,
+    expected_format: CopetCommandFormat,
+) -> bool {
     parse_copet_hook_command(command).is_some_and(|parsed| {
-        parsed.adapter_id == expected_adapter_id
+        parsed.format == expected_format
+            && parsed.adapter_id == expected_adapter_id
             && parsed.event_arg == expected_cli_event
             && parsed.helper_path == expected_helper_path.to_string_lossy()
     })
@@ -841,8 +883,16 @@ pub(crate) fn matches_expected_copet_command(
 
 pub(crate) fn parse_copet_hook_command(command: &str) -> Option<ParsedCopetCommand> {
     parse_unix_copet_hook_command(command)
-        .or_else(|| parse_windows_cmd_copet_hook_command(command))
+        .or_else(|| parse_windows_encoded_ps1_copet_hook_command(command))
         .or_else(|| parse_powershell_copet_hook_command(command))
+        .or_else(|| parse_windows_cmd_copet_hook_command(command))
+        .or_else(|| parse_windows_file_ps1_copet_hook_command(command))
+}
+
+fn helper_file_basename(path: &str) -> Option<&str> {
+    path.rsplit(['/', '\\'])
+        .next()
+        .filter(|segment| !segment.is_empty())
 }
 
 fn parse_unix_copet_hook_command(command: &str) -> Option<ParsedCopetCommand> {
@@ -858,7 +908,7 @@ fn parse_unix_copet_hook_command(command: &str) -> Option<ParsedCopetCommand> {
     if helper_path != guard_path {
         return None;
     }
-    if Path::new(&helper_path).file_name().and_then(|n| n.to_str()) != Some(HELPER_NAME) {
+    if helper_file_basename(&helper_path) != Some(HELPER_NAME) {
         return None;
     }
 
@@ -867,6 +917,7 @@ fn parse_unix_copet_hook_command(command: &str) -> Option<ParsedCopetCommand> {
         helper_path,
         adapter_id,
         event_arg,
+        format: CopetCommandFormat::UnixSh,
     })
 }
 
@@ -879,7 +930,7 @@ fn parse_windows_cmd_copet_hook_command(command: &str) -> Option<ParsedCopetComm
     if helper_path != guard_path {
         return None;
     }
-    if Path::new(&helper_path).file_name().and_then(|n| n.to_str()) != Some(HELPER_CMD_NAME) {
+    if helper_file_basename(&helper_path) != Some(HELPER_CMD_NAME) {
         return None;
     }
 
@@ -888,6 +939,7 @@ fn parse_windows_cmd_copet_hook_command(command: &str) -> Option<ParsedCopetComm
         helper_path,
         adapter_id,
         event_arg,
+        format: CopetCommandFormat::WindowsCmd,
     })
 }
 
@@ -900,7 +952,7 @@ fn parse_powershell_copet_hook_command(command: &str) -> Option<ParsedCopetComma
     if helper_path != guard_path {
         return None;
     }
-    if Path::new(&helper_path).file_name().and_then(|n| n.to_str()) != Some(HELPER_PS1_NAME) {
+    if helper_file_basename(&helper_path) != Some(HELPER_PS1_NAME) {
         return None;
     }
 
@@ -909,6 +961,67 @@ fn parse_powershell_copet_hook_command(command: &str) -> Option<ParsedCopetComma
         helper_path,
         adapter_id,
         event_arg,
+        format: CopetCommandFormat::PowerShellInline,
+    })
+}
+
+pub fn decode_windows_powershell_encoded_command(command: &str) -> Option<String> {
+    let encoded = command
+        .trim()
+        .strip_prefix(WINDOWS_ENCODED_PS1_PREFIX)?
+        .trim();
+    if encoded.is_empty() || encoded.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let bytes = base64_decode(encoded)?;
+    if bytes.len() % 2 != 0 {
+        return None;
+    }
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    String::from_utf16(&units).ok()
+}
+
+fn parse_windows_encoded_ps1_copet_hook_command(command: &str) -> Option<ParsedCopetCommand> {
+    let script = decode_windows_powershell_encoded_command(command)?;
+    let mut parsed = parse_powershell_copet_hook_command(&script)?;
+    parsed.format = CopetCommandFormat::WindowsEncodedPowerShell;
+    Some(parsed)
+}
+
+fn parse_windows_file_ps1_copet_hook_command(command: &str) -> Option<ParsedCopetCommand> {
+    let trimmed = command.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("powershell.exe ")
+        && !lower.starts_with("powershell ")
+        && !lower.starts_with("pwsh.exe ")
+        && !lower.starts_with("pwsh ")
+    {
+        return None;
+    }
+    let file_flag_idx = lower.find(" -file ")?;
+    let after_file = trimmed[file_flag_idx + " -file ".len()..].trim_start();
+    let (helper_path, args) = if after_file.starts_with('\'') {
+        parse_ps1_quoted_word(after_file)?
+    } else if after_file.starts_with('"') {
+        parse_cmd_quoted_word(after_file)?
+    } else {
+        let split_at = after_file.find(char::is_whitespace)?;
+        (after_file[..split_at].to_string(), &after_file[split_at..])
+    };
+    if !helper_file_basename(&helper_path)
+        .is_some_and(|name| name.eq_ignore_ascii_case(HELPER_PS1_NAME))
+    {
+        return None;
+    }
+    let (adapter_id, event_arg) = parse_two_args(args)?;
+    Some(ParsedCopetCommand {
+        helper_path,
+        adapter_id,
+        event_arg,
+        format: CopetCommandFormat::WindowsFilePowerShell,
     })
 }
 
@@ -1042,7 +1155,7 @@ pub(crate) fn platform_hook_command(
 ) -> String {
     #[cfg(windows)]
     {
-        windows_cmd_hook_command(adapter_id, &manager.helper_cmd_path(), cli_event)
+        windows_powershell_encoded_hook_command(adapter_id, &manager.helper_ps1_path(), cli_event)
     }
     #[cfg(not(windows))]
     {
@@ -1063,16 +1176,21 @@ pub(crate) fn unix_hook_command(adapter_id: &str, helper_path: &Path, cli_event:
     }
 }
 
-pub(crate) fn windows_cmd_hook_command(
+/// Builds a quote-free, shell-agnostic Windows hook command using PowerShell's
+/// UTF-16LE `-EncodedCommand`. Because the resulting command contains zero `"`
+/// characters and zero spaces inside argument tokens, it survives Go's
+/// `exec.Command("cmd", "/c", cmd)` (`syscall.EscapeArg`), Rust's `cmd /C`,
+/// PowerShell `& <cmd>` pipelines, and user home directories with spaces or
+/// special characters.
+pub fn windows_powershell_encoded_hook_command(
     adapter_id: &str,
-    helper_cmd_path: &Path,
+    helper_ps1_path: &Path,
     cli_event: &str,
 ) -> String {
-    let path = helper_cmd_path.to_string_lossy().replace('"', "\"\"");
-    let fallback_output = crate::hook_runner::default_stdout_for(adapter_id, cli_event);
-    format!(
-        "if exist \"{path}\" (\"{path}\" {adapter_id} {cli_event}) else (echo {fallback_output})"
-    )
+    let script = powershell_hook_command(adapter_id, helper_ps1_path, cli_event);
+    let utf16le: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let encoded = base64_encode(&utf16le);
+    format!("{WINDOWS_ENCODED_PS1_PREFIX}{encoded}")
 }
 
 pub(crate) fn powershell_hook_command(
@@ -1085,8 +1203,97 @@ pub(crate) fn powershell_hook_command(
         adapter_id, cli_event,
     ));
     format!(
-        "if (Test-Path -LiteralPath {path}) {{ & {path} {adapter_id} {cli_event} }} else {{ Write-Output {fallback_output} }}"
+        "if (Test-Path -LiteralPath {path}) {{ & {path} {adapter_id} {cli_event} }} else {{ [Console]::Out.WriteLine({fallback_output}) }}"
     )
+}
+
+const BASE64_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn base64_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        let triple = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
+
+        out.push(BASE64_ALPHABET[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(BASE64_ALPHABET[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(BASE64_ALPHABET[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(BASE64_ALPHABET[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn base64_decode(encoded: &str) -> Option<Vec<u8>> {
+    let bytes = encoded.as_bytes();
+    if bytes.is_empty() || bytes.len() % 4 != 0 {
+        return None;
+    }
+
+    let decode_val = |byte: u8| -> Option<u8> {
+        match byte {
+            b'A'..=b'Z' => Some(byte - b'A'),
+            b'a'..=b'z' => Some(byte - b'a' + 26),
+            b'0'..=b'9' => Some(byte - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    for (chunk_idx, chunk) in bytes.chunks_exact(4).enumerate() {
+        let is_last = chunk_idx + 1 == bytes.len() / 4;
+        let pad_count = if chunk[3] == b'=' {
+            if !is_last {
+                return None;
+            }
+            if chunk[2] == b'=' {
+                2
+            } else {
+                1
+            }
+        } else {
+            if chunk[2] == b'=' {
+                return None;
+            }
+            0
+        };
+
+        let v0 = decode_val(chunk[0])? as u32;
+        let v1 = decode_val(chunk[1])? as u32;
+        let v2 = if pad_count >= 2 {
+            0
+        } else {
+            decode_val(chunk[2])? as u32
+        };
+        let v3 = if pad_count >= 1 {
+            0
+        } else {
+            decode_val(chunk[3])? as u32
+        };
+
+        let triple = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+        out.push(((triple >> 16) & 0xff) as u8);
+        if pad_count < 2 {
+            out.push(((triple >> 8) & 0xff) as u8);
+        }
+        if pad_count < 1 {
+            out.push((triple & 0xff) as u8);
+        }
+    }
+
+    Some(out)
 }
 
 fn helper_sh_script(hook_binary: &Path) -> String {
@@ -1188,15 +1395,16 @@ if (Test-Path -LiteralPath $CopetBin) {{
   & $CopetBin hook $Agent $Event
   if ($LASTEXITCODE -eq 0) {{ exit 0 }}
 }}
-if ($Agent -eq "antigravity" -and ($Event -eq "PreToolUse" -or $Event -eq "Stop")) {{
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+if ($Agent -ieq "antigravity" -and ($Event -ieq "PreToolUse" -or $Event -ieq "Stop" -or $Event -ieq "tool.before" -or $Event -ieq "session.stop")) {{
   [Console]::Out.WriteLine('{{"decision":"allow"}}')
   exit 0
 }}
-if ($Agent -eq "grok" -and $Event -eq "PreToolUse") {{
+if ($Agent -ieq "grok" -and ($Event -ieq "PreToolUse" -or $Event -ieq "pre_tool_use" -or $Event -ieq "tool.before")) {{
   [Console]::Out.WriteLine('{{"decision":"allow"}}')
   exit 0
 }}
-if (($Agent -eq "cursor" -or $Agent -eq "grok-t3") -and $Event -eq "beforeSubmitPrompt") {{
+if (($Agent -ieq "cursor" -or $Agent -ieq "grok-t3") -and ($Event -ieq "beforeSubmitPrompt" -or $Event -ieq "user.prompt")) {{
   [Console]::Out.WriteLine('{{"continue":true}}')
   exit 0
 }}

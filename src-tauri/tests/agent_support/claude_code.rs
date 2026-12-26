@@ -1,10 +1,12 @@
-use super::helpers::{copet_test_binary, manager_with_fake_agents, read_json};
+use super::helpers::{
+    copet_test_binary, direct_helper_command, manager_with_fake_agents, normalize_stdout, read_json,
+};
 use copet_lib::agents::AgentManager;
 use std::{
     fs,
     io::{Read, Write},
     net::TcpListener,
-    process::{Command, Stdio},
+    process::Stdio,
     sync::mpsc,
     time::{Duration, Instant},
 };
@@ -56,7 +58,8 @@ fn claude_install_merges_async_v2_hooks_and_uninstall_preserves_user_hooks() {
     manager.uninstall("claude-code").unwrap();
     let uninstalled = fs::read_to_string(&settings).unwrap();
     assert!(uninstalled.contains("echo user"));
-    assert!(!uninstalled.contains("copet-hook.sh"));
+    assert!(!uninstalled.contains("copet-hook"));
+    assert!(!uninstalled.contains("-EncodedCommand "));
     assert!(!root.join("adapters/claude-code.json").exists());
 }
 
@@ -161,8 +164,7 @@ fn claude_helper_ignores_cursor_and_grok_compatibility_hook_payloads() {
     });
 
     // 1. Cursor compatibility payload (`cursor_version` field)
-    let mut child = Command::new(root.join("hooks/copet-hook.sh"))
-        .args(["claude-code", "UserPromptSubmit"])
+    let mut child = direct_helper_command(&root, &["claude-code", "UserPromptSubmit"])
         .env("COPET_RUNTIME_DIR", &runtime)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -178,11 +180,10 @@ fn claude_helper_ignores_cursor_and_grok_compatibility_hook_payloads() {
         .unwrap();
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success());
-    assert_eq!(String::from_utf8_lossy(&output.stdout), "{}\n");
+    assert_eq!(normalize_stdout(&output.stdout), "{}\n");
 
     // 2. Grok Build externalCompat invocation (`GROK_HOOK_EVENT` env var)
-    let mut grok_child = Command::new(root.join("hooks/copet-hook.sh"))
-        .args(["claude-code", "UserPromptSubmit"])
+    let mut grok_child = direct_helper_command(&root, &["claude-code", "UserPromptSubmit"])
         .env("COPET_RUNTIME_DIR", &runtime)
         .env("GROK_HOOK_EVENT", "UserPromptSubmit")
         .stdin(Stdio::piped())
@@ -197,7 +198,7 @@ fn claude_helper_ignores_cursor_and_grok_compatibility_hook_payloads() {
         .unwrap();
     let grok_output = grok_child.wait_with_output().unwrap();
     assert!(grok_output.status.success());
-    assert_eq!(String::from_utf8_lossy(&grok_output.stdout), "{}\n");
+    assert_eq!(normalize_stdout(&grok_output.stdout), "{}\n");
 
     let request = receiver.recv_timeout(Duration::from_secs(2)).unwrap();
     assert!(

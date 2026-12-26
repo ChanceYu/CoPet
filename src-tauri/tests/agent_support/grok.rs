@@ -1,5 +1,6 @@
 use super::helpers::{
-    copet_test_binary, manager_with_fake_agents, read_json, with_cleared_grok_home,
+    copet_test_binary, decoded_hook_command, manager_with_fake_agents, normalize_stdout,
+    platform_helper_rel_path, read_json, shell_command, with_cleared_grok_home,
     with_empty_grok_home, with_grok_home,
 };
 use copet_lib::agents::AgentManager;
@@ -7,7 +8,7 @@ use std::{
     fs,
     io::{Read, Write},
     net::TcpListener,
-    process::{Command, Stdio},
+    process::Stdio,
     sync::mpsc,
     time::{Duration, Instant},
 };
@@ -62,9 +63,7 @@ fn grok_install_writes_dedicated_hooks_file_without_unsupported_async_field() {
                 handler.get("statusMessage").is_none(),
                 "Grok Build hooks should not set statusMessage: {handler}"
             );
-            assert!(handler["command"]
-                .as_str()
-                .unwrap()
+            assert!(decoded_hook_command(handler["command"].as_str().unwrap())
                 .contains(&format!(" grok {event}")));
         }
     });
@@ -178,14 +177,13 @@ fn grok_pre_tool_use_allows_tool_when_shim_is_missing() {
         let manager = manager_with_fake_agents(&root, &home);
 
         manager.install("grok").unwrap();
-        fs::remove_file(root.join("hooks/copet-hook.sh")).unwrap();
+        fs::remove_file(root.join(platform_helper_rel_path())).unwrap();
 
         let hooks = read_json(home.join(".grok/hooks/copet.json"));
         let command = hooks["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
             .as_str()
             .unwrap();
-        let output = Command::new("sh")
-            .args(["-c", command])
+        let output = shell_command(command)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -195,7 +193,7 @@ fn grok_pre_tool_use_allows_tool_when_shim_is_missing() {
 
         assert!(output.status.success());
         assert_eq!(
-            String::from_utf8_lossy(&output.stdout),
+            normalize_stdout(&output.stdout),
             "{\"decision\":\"allow\"}\n"
         );
     });
@@ -259,8 +257,7 @@ fn grok_end_to_end_shim_posts_runtime_events_and_outputs_allow() {
         let command = hooks["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
             .as_str()
             .unwrap();
-        let mut child = Command::new("sh")
-            .args(["-c", command])
+        let mut child = shell_command(command)
             .env("COPET_RUNTIME_DIR", &runtime)
             .env("GROK_SESSION_ID", "grok-sess-42")
             .stdin(Stdio::piped())
@@ -279,7 +276,7 @@ fn grok_end_to_end_shim_posts_runtime_events_and_outputs_allow() {
         let output = child.wait_with_output().unwrap();
         assert!(output.status.success());
         assert_eq!(
-            String::from_utf8_lossy(&output.stdout),
+            normalize_stdout(&output.stdout),
             "{\"decision\":\"allow\"}\n"
         );
 
@@ -344,9 +341,15 @@ fn grok_bridges_cursor_hooks_for_t3_code_and_coexists_cleanly_with_standalone_cu
         manager.uninstall("grok").unwrap();
         assert!(!manager.inspect("grok").unwrap().installed);
         assert!(manager.inspect("cursor").unwrap().healthy);
-        let cursor_hooks = fs::read_to_string(home.join(".cursor/hooks.json")).unwrap();
-        assert!(!cursor_hooks.contains("grok-t3"));
-        assert!(cursor_hooks.contains(" cursor "));
+        let cursor_hooks = read_json(home.join(".cursor/hooks.json"));
+        let pre_tool_commands: Vec<String> = cursor_hooks["hooks"]["preToolUse"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["command"].as_str().map(decoded_hook_command))
+            .collect();
+        assert!(pre_tool_commands.iter().all(|c| !c.contains("grok-t3")));
+        assert!(pre_tool_commands.iter().any(|c| c.contains(" cursor ")));
     });
 }
 

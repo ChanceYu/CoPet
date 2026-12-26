@@ -1,13 +1,13 @@
 use super::helpers::{
-    copet_test_binary, manager_with_fake_agents, read_json, with_cleared_codex_home,
-    with_codex_home,
+    copet_test_binary, direct_helper_command, manager_with_fake_agents, normalize_stdout,
+    read_json, with_cleared_codex_home, with_codex_home,
 };
 use copet_lib::agents::AgentManager;
 use std::{
     fs,
     io::{Read, Write},
     net::TcpListener,
-    process::{Command, Stdio},
+    process::Stdio,
     sync::{mpsc, Mutex},
     time::{Duration, Instant},
 };
@@ -61,10 +61,15 @@ fn codex_install_writes_async_v2_hooks_json_and_enables_hooks_feature() {
                 .as_str()
                 .unwrap()
                 .contains(&format!(" codex {event}")));
-            assert!(handler["commandWindows"]
-                .as_str()
-                .unwrap()
-                .contains(&format!(" codex {event}")));
+            let cmd_win = handler["commandWindows"].as_str().unwrap();
+            assert!(
+                !cmd_win.contains('"'),
+                "Windows hook command must not contain double quotes: {cmd_win}"
+            );
+            let decoded_win = copet_lib::agents::decode_windows_powershell_encoded_command(cmd_win)
+                .expect("commandWindows must be valid UTF-16LE -EncodedCommand");
+            assert!(decoded_win.contains("copet-hook.ps1"));
+            assert!(decoded_win.contains(&format!(" codex {event}")));
         }
     });
 }
@@ -148,9 +153,7 @@ fn codex_helper_bypasses_loopback_proxy_when_posting_runtime_events() {
             }
         });
 
-        let helper = root.join("hooks/copet-hook.sh");
-        let mut child = Command::new(helper)
-            .args(["codex", "PreToolUse"])
+        let mut child = direct_helper_command(&root, &["codex", "PreToolUse"])
             .env("COPET_RUNTIME_DIR", &runtime)
             .env("HTTP_PROXY", "http://127.0.0.1:9")
             .env("HTTPS_PROXY", "http://127.0.0.1:9")
@@ -171,7 +174,7 @@ fn codex_helper_bypasses_loopback_proxy_when_posting_runtime_events() {
             .unwrap();
         let output = child.wait_with_output().unwrap();
         assert!(output.status.success());
-        assert_eq!(String::from_utf8_lossy(&output.stdout), "{}\n");
+        assert_eq!(normalize_stdout(&output.stdout), "{}\n");
 
         let request = receiver
             .recv_timeout(Duration::from_secs(4))
@@ -196,8 +199,7 @@ fn codex_helper_outputs_schema_neutral_json_when_runtime_is_unavailable() {
 
         manager.install("codex").unwrap();
 
-        let output = Command::new(root.join("hooks/copet-hook.sh"))
-            .args(["codex", "Stop"])
+        let output = direct_helper_command(&root, &["codex", "Stop"])
             .env("COPET_RUNTIME_DIR", &runtime)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -207,7 +209,7 @@ fn codex_helper_outputs_schema_neutral_json_when_runtime_is_unavailable() {
             .unwrap();
 
         assert!(output.status.success());
-        assert_eq!(String::from_utf8_lossy(&output.stdout), "{}\n");
+        assert_eq!(normalize_stdout(&output.stdout), "{}\n");
     });
 }
 

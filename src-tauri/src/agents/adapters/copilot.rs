@@ -6,9 +6,9 @@ use std::{
 use serde_json::{json, Value};
 
 use super::super::{
-    is_copet_command_for_adapter, matches_expected_copet_command, powershell_hook_command,
-    read_json_object_optional, unix_hook_command, write_json_atomic, AdapterError, AdapterStatus,
-    AgentManager, CliAdapter,
+    is_copet_command_for_adapter, matches_expected_copet_command_with_format,
+    powershell_hook_command, read_json_object_optional, unix_hook_command, write_json_atomic,
+    AdapterError, AdapterStatus, AgentManager, CliAdapter, CopetCommandFormat,
 };
 
 pub(super) static ADAPTER: CopilotCliAdapter = CopilotCliAdapter;
@@ -173,12 +173,24 @@ fn hook_entry_matches_event(
             .get("bash")
             .and_then(Value::as_str)
             .is_some_and(|command| {
-                matches_expected_copet_command(command, adapter_id, cli_event, expected_sh_helper)
+                matches_expected_copet_command_with_format(
+                    command,
+                    adapter_id,
+                    cli_event,
+                    expected_sh_helper,
+                    CopetCommandFormat::UnixSh,
+                )
             })
         && entry
             .get("powershell")
             .and_then(Value::as_str)
             .is_some_and(|command| {
-                matches_expected_copet_command(command, adapter_id, cli_event, expected_ps1_helper)
+                matches_expected_copet_command_with_format(
+                    command,
+                    adapter_id,
+                    cli_event,
+                    expected_ps1_helper,
+                    CopetCommandFormat::PowerShellInline,
+                )
             })
 }

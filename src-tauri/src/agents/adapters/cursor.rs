@@ -2,14 +2,10 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
-#[cfg(windows)]
-use super::super::powershell_hook_command;
-#[cfg(not(windows))]
-use super::super::unix_hook_command;
 use super::super::{
-    is_copet_command_for_adapter, matches_expected_copet_command, read_json_object_optional,
-    read_json_object_required, write_json_atomic, AdapterError, AdapterStatus, AgentManager,
-    CliAdapter,
+    is_copet_command_for_adapter, matches_expected_copet_command, platform_hook_command,
+    read_json_object_optional, read_json_object_required, write_json_atomic, AdapterError,
+    AdapterStatus, AgentManager, CliAdapter,
 };
 
 pub(super) static ADAPTER: CursorAdapter = CursorAdapter;
@@ -78,32 +74,6 @@ pub(super) fn cursor_hooks_config_path(home: &Path) -> PathBuf {
     home.join(".cursor").join("hooks.json")
 }
 
-fn cursor_expected_helper_path(manager: &AgentManager) -> PathBuf {
-    #[cfg(windows)]
-    {
-        manager.helper_ps1_path()
-    }
-    #[cfg(not(windows))]
-    {
-        manager.helper_path()
-    }
-}
-
-fn cursor_platform_hook_command(
-    manager: &AgentManager,
-    hook_adapter_tag: &str,
-    cli_event: &str,
-) -> String {
-    #[cfg(windows)]
-    {
-        powershell_hook_command(hook_adapter_tag, &manager.helper_ps1_path(), cli_event)
-    }
-    #[cfg(not(windows))]
-    {
-        unix_hook_command(hook_adapter_tag, &manager.helper_path(), cli_event)
-    }
-}
-
 pub(super) fn inspect_cursor_tagged_hooks(
     manager: &AgentManager,
     config_path: &Path,
@@ -134,7 +104,7 @@ pub(super) fn inspect_cursor_tagged_hooks(
         return Ok(AdapterStatus::NotInstalled);
     }
 
-    let expected_helper = cursor_expected_helper_path(manager);
+    let expected_helper = manager.expected_command_helper_path();
     let all_match = value.get("version").and_then(Value::as_u64) == Some(1)
         && EVENTS.iter().all(|cli_event| {
             hooks
@@ -233,7 +203,7 @@ fn install_cursor_hooks(
             .ok_or_else(|| AdapterError::InvalidJson(path.to_path_buf()))?
             .push(json!({
                 "type": "command",
-                "command": cursor_platform_hook_command(manager, hook_adapter_tag, cli_event),
+                "command": platform_hook_command(manager, hook_adapter_tag, cli_event),
                 "timeout": TIMEOUT_SEC,
                 "failClosed": false
             }));

@@ -24,6 +24,69 @@ pub fn copet_test_binary() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_CoPet"))
 }
 
+pub fn decoded_hook_command(command: &str) -> String {
+    copet_lib::agents::decode_windows_powershell_encoded_command(command)
+        .unwrap_or_else(|| command.to_string())
+}
+
+pub fn platform_helper_rel_path() -> &'static str {
+    if cfg!(windows) {
+        "hooks/copet-hook.ps1"
+    } else {
+        "hooks/copet-hook.sh"
+    }
+}
+
+pub fn platform_helper_name() -> &'static str {
+    if cfg!(windows) {
+        "copet-hook.ps1"
+    } else {
+        "copet-hook.sh"
+    }
+}
+
+pub fn shell_command(command_str: &str) -> std::process::Command {
+    #[cfg(windows)]
+    {
+        let mut cmd = std::process::Command::new("cmd.exe");
+        cmd.args(["/C", command_str]);
+        cmd
+    }
+    #[cfg(not(windows))]
+    {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", command_str]);
+        cmd
+    }
+}
+
+pub fn direct_helper_command(root: &std::path::Path, args: &[&str]) -> std::process::Command {
+    #[cfg(windows)]
+    {
+        let mut cmd = std::process::Command::new("powershell.exe");
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ]);
+        cmd.arg(root.join("hooks/copet-hook.ps1"));
+        cmd.args(args);
+        cmd
+    }
+    #[cfg(not(windows))]
+    {
+        let mut cmd = std::process::Command::new(root.join("hooks/copet-hook.sh"));
+        cmd.args(args);
+        cmd
+    }
+}
+
+pub fn normalize_stdout(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).replace("\r\n", "\n")
+}
+
 pub fn read_json(path: impl AsRef<std::path::Path>) -> Value {
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
 }
