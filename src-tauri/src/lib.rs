@@ -16,7 +16,10 @@ pub mod window_placement;
 
 use agents::{AdapterError, AdapterOperationResult, AdapterSummary, AgentManager};
 use app_state::{AgentMessageDisplay, AppState, PetInteractionPrefs, PetWindowSize};
-use config_store::{set_builtin_pets_dir, set_builtin_sounds_dir, ConfigStore, PetImportResult};
+use config_store::{
+    builtin_pets_dir, builtin_sounds_dir, resolve_builtin_asset_dir, set_builtin_pets_dir,
+    set_builtin_sounds_dir, ConfigStore, PetImportResult,
+};
 use i18n::{default_locale, t, Locale, LocalePreference, MessageKey};
 use pet_import::{PetImportCommitResult, PetImportPreviewBatch, PetImportSession};
 use pet_package::PetSummary;
@@ -26,7 +29,6 @@ use std::path::PathBuf;
 use std::time::Duration;
 use tauri::{
     menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
-    path::BaseDirectory,
     tray::{TrayIcon, TrayIconBuilder},
     AppHandle, Emitter, EventTarget, Manager, WebviewWindow, WebviewWindowBuilder, Wry,
 };
@@ -42,47 +44,61 @@ const APP_STATE_CHANGED_EVENT: &str = "copet-app-state-changed";
 const PET_WINDOW_VISIBILITY_CHANGED_EVENT: &str = "copet-pet-window-visibility-changed";
 
 fn resolve_builtin_pets_dir(app: &tauri::App) -> Option<PathBuf> {
-    if let Ok(path) = app.path().resolve("assets/pets", BaseDirectory::Resource) {
-        if path.is_dir() {
-            return Some(path);
-        }
-    }
-    // Fallback for `tauri dev` and other ad-hoc launches where the bundle layout
-    // isn't installed: the manifest-relative path is the source of truth.
-    let dev_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/pets");
-    dev_path.is_dir().then_some(dev_path)
+    let resource_dir = app.path().resource_dir().ok();
+    let exe = std::env::current_exe().ok();
+    let exe_dir = exe.as_deref().and_then(std::path::Path::parent);
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    resolve_builtin_asset_dir(
+        resource_dir.as_deref(),
+        exe_dir,
+        Some(manifest_dir),
+        "assets/pets",
+    )
 }
 
 fn resolve_builtin_sounds_dir(app: &tauri::App) -> Option<PathBuf> {
-    if let Ok(path) = app.path().resolve("assets/sounds", BaseDirectory::Resource) {
-        if path.is_dir() {
-            return Some(path);
-        }
+    let resource_dir = app.path().resource_dir().ok();
+    let exe = std::env::current_exe().ok();
+    let exe_dir = exe.as_deref().and_then(std::path::Path::parent);
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    resolve_builtin_asset_dir(
+        resource_dir.as_deref(),
+        exe_dir,
+        Some(manifest_dir),
+        "assets/sounds",
+    )
+}
+
+fn configure_builtin_assets(app: &tauri::App) {
+    if let Some(dir) = resolve_builtin_pets_dir(app) {
+        set_builtin_pets_dir(dir.clone());
+        let _ = app.asset_protocol_scope().allow_directory(&dir, true);
     }
-    // Fallback for `tauri dev` and other ad-hoc launches where the bundle layout
-    // isn't installed: the manifest-relative path is the source of truth.
-    let dev_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/sounds");
-    dev_path.is_dir().then_some(dev_path)
+    if let Some(dir) = builtin_pets_dir() {
+        let _ = app.asset_protocol_scope().allow_directory(&dir, true);
+    }
+
+    if let Some(dir) = resolve_builtin_sounds_dir(app) {
+        set_builtin_sounds_dir(dir.clone());
+        let _ = app.asset_protocol_scope().allow_directory(&dir, true);
+    }
+    if let Some(dir) = builtin_sounds_dir() {
+        let _ = app.asset_protocol_scope().allow_directory(&dir, true);
+    }
 }
 
 /// Resolve built-in asset directories from the executable's location before
-/// the Tauri app is built. This is critical because the webview loads and the
-/// frontend calls `get_app_state` → `list_pets()` before `setup()` runs.
-/// Without this early init, `scan_builtin_pets()` finds nothing because the
-/// OnceLock hasn't been populated yet, and the pet window renders with zero
-/// pets — no sprite, no animation, and the window collapses to a 72px-tall sliver.
+/// the Tauri app is built. This covers bundled layouts (`exe_dir/assets/...`,
+/// macOS `Contents/Resources/assets/...`) and Cargo/`tauri-build` layouts
+/// (`exe_dir/build/assets/...`) even before `tauri::App` exists.
 fn init_builtin_dirs_from_exe() {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            let pets = exe_dir.join("assets").join("pets");
-            if pets.is_dir() {
-                set_builtin_pets_dir(pets);
-            }
-            let sounds = exe_dir.join("assets").join("sounds");
-            if sounds.is_dir() {
-                set_builtin_sounds_dir(sounds);
-            }
-        }
+    let exe = std::env::current_exe().ok();
+    let exe_dir = exe.as_deref().and_then(std::path::Path::parent);
+    if let Some(pets) = resolve_builtin_asset_dir(None, exe_dir, None, "assets/pets") {
+        set_builtin_pets_dir(pets);
+    }
+    if let Some(sounds) = resolve_builtin_asset_dir(None, exe_dir, None, "assets/sounds") {
+        set_builtin_sounds_dir(sounds);
     }
 }
 
@@ -1047,14 +1063,9 @@ pub fn run() {
         builder = builder.plugin(tauri_nspanel::init());
     }
 
-    builder
+    let app = builder
         .setup(|app| {
-            if let Some(dir) = resolve_builtin_pets_dir(app) {
-                set_builtin_pets_dir(dir);
-            }
-            if let Some(dir) = resolve_builtin_sounds_dir(app) {
-                set_builtin_sounds_dir(dir);
-            }
+            configure_builtin_assets(app);
             let store = ConfigStore::from_home()?;
             // ensure_ready already builds the complete startup snapshot. Reuse
             // it for window sizing, menus, and the initial frontend event so
@@ -1157,22 +1168,30 @@ pub fn run() {
             commands::run_pet_startup_window_animation
         ])
         .build(tauri::generate_context!())
-        .expect("failed to build CoPet")
-        .run(|app, event| match event {
-            #[cfg(target_os = "macos")]
-            tauri::RunEvent::Reopen { .. } => {
-                // macOS Dock click on the running app. The settings window
-                // hides (not closes) on red-light, so the app icon stays in
-                // the Dock; restore the window here so the click "reopens"
-                // the app the way users expect.
-                let _ = show_settings_window(app);
-                schedule_pet_window_z_order_reassertions(app);
-            }
-            tauri::RunEvent::Resumed => {
-                schedule_pet_window_z_order_reassertions(app);
-            }
-            _ => {}
-        });
+        .expect("failed to build CoPet");
+
+    // Populate built-in asset directories and register them in the asset
+    // protocol scope BEFORE `app.run(...)` creates any windows. On Windows,
+    // creating the second window (`settings`) pumps the Win32 message loop
+    // before `.setup()` runs, allowing the `pet` webview to call
+    // `get_app_state` and fetch `asset://` spritesheets during window creation.
+    configure_builtin_assets(&app);
+
+    app.run(|app, event| match event {
+        #[cfg(target_os = "macos")]
+        tauri::RunEvent::Reopen { .. } => {
+            // macOS Dock click on the running app. The settings window
+            // hides (not closes) on red-light, so the app icon stays in
+            // the Dock; restore the window here so the click "reopens"
+            // the app the way users expect.
+            let _ = show_settings_window(app);
+            schedule_pet_window_z_order_reassertions(app);
+        }
+        tauri::RunEvent::Resumed => {
+            schedule_pet_window_z_order_reassertions(app);
+        }
+        _ => {}
+    });
 }
 
 #[cfg(debug_assertions)]

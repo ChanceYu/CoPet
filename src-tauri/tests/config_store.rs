@@ -1,9 +1,9 @@
 use copet_lib::{
     app_state::AgentMessageDisplay,
-    config_store::ConfigStore,
+    config_store::{resolve_builtin_asset_dir, strip_windows_verbatim_disk_prefix, ConfigStore},
     i18n::{Locale, LocalePreference},
 };
-use std::{fs, path::Path, path::PathBuf};
+use std::{fs, path::Component, path::Path, path::PathBuf};
 
 const NON_DEFAULT_BUILTIN_PET_ID: &str = "dragon";
 const PRIMARY_BUILTIN_PET_ID: &str = "copet-neo";
@@ -887,6 +887,116 @@ fn removing_system_pet_is_rejected_by_namespace() {
     let error = store.remove_pet("system:copet-neo").unwrap_err();
 
     assert!(error.to_string().contains("built-in"));
+}
+
+#[test]
+fn resolve_builtin_asset_dir_prefers_resource_and_exe_dirs_before_build_and_manifest_fallbacks() {
+    let temp = tempfile::tempdir().unwrap();
+    let resource_dir = temp.path().join("resource-root");
+    let contents_dir = temp.path().join("CoPet.app").join("Contents");
+    let exe_dir = contents_dir.join("MacOS");
+    let manifest_dir = temp.path().join("manifest-root");
+
+    assert_eq!(
+        resolve_builtin_asset_dir(
+            Some(&resource_dir),
+            Some(&exe_dir),
+            Some(&manifest_dir),
+            "assets/pets"
+        ),
+        None
+    );
+
+    let manifest_pets = manifest_dir.join("assets").join("pets");
+    fs::create_dir_all(&manifest_pets).unwrap();
+    assert_eq!(
+        resolve_builtin_asset_dir(
+            Some(&resource_dir),
+            Some(&exe_dir),
+            Some(&manifest_dir),
+            "assets/pets"
+        ),
+        Some(manifest_pets)
+    );
+
+    let cargo_build_pets = exe_dir.join("build").join("assets").join("pets");
+    fs::create_dir_all(&cargo_build_pets).unwrap();
+    assert_eq!(
+        resolve_builtin_asset_dir(
+            Some(&resource_dir),
+            Some(&exe_dir),
+            Some(&manifest_dir),
+            "assets/pets"
+        ),
+        Some(cargo_build_pets)
+    );
+
+    let macos_bundle_pets = contents_dir.join("Resources").join("assets").join("pets");
+    fs::create_dir_all(&macos_bundle_pets).unwrap();
+    let resolved_macos = resolve_builtin_asset_dir(
+        Some(&resource_dir),
+        Some(&exe_dir),
+        Some(&manifest_dir),
+        "assets/pets",
+    )
+    .unwrap();
+    assert_eq!(resolved_macos, macos_bundle_pets);
+    assert!(
+        !resolved_macos
+            .components()
+            .any(|component| matches!(component, Component::ParentDir)),
+        "resolved built-in path must not contain `..` components rejected by Tauri SafePathBuf"
+    );
+
+    let exe_pets = exe_dir.join("assets").join("pets");
+    fs::create_dir_all(&exe_pets).unwrap();
+    assert_eq!(
+        resolve_builtin_asset_dir(
+            Some(&resource_dir),
+            Some(&exe_dir),
+            Some(&manifest_dir),
+            "assets/pets"
+        ),
+        Some(exe_pets)
+    );
+
+    let resource_pets = resource_dir.join("assets").join("pets");
+    fs::create_dir_all(&resource_pets).unwrap();
+    assert_eq!(
+        resolve_builtin_asset_dir(
+            Some(&resource_dir),
+            Some(&exe_dir),
+            Some(&manifest_dir),
+            "assets/pets"
+        ),
+        Some(resource_pets)
+    );
+}
+
+#[test]
+fn strip_windows_verbatim_disk_prefix_normalizes_canonicalized_drive_paths() {
+    assert_eq!(
+        strip_windows_verbatim_disk_prefix(PathBuf::from(
+            r"\\?\C:\Program Files\CoPet\assets\pets"
+        )),
+        PathBuf::from(r"C:\Program Files\CoPet\assets\pets")
+    );
+    assert_eq!(
+        strip_windows_verbatim_disk_prefix(PathBuf::from(
+            r"\\?\UNC\fileserver\share\CoPet\assets\pets"
+        )),
+        PathBuf::from(r"\\?\UNC\fileserver\share\CoPet\assets\pets")
+    );
+    assert_eq!(
+        strip_windows_verbatim_disk_prefix(PathBuf::from(r"C:\Users\yuboi\.copet\pets")),
+        PathBuf::from(r"C:\Users\yuboi\.copet\pets")
+    );
+    assert_eq!(
+        strip_windows_verbatim_disk_prefix(PathBuf::from(
+            "/Applications/CoPet.app/Contents/Resources/assets/pets"
+        )),
+        PathBuf::from("/Applications/CoPet.app/Contents/Resources/assets/pets")
+    );
 }
 
 fn create_user_pet(root: &Path, id: &str, display_name: &str) {

@@ -70,10 +70,47 @@ static BUILTIN_SOUNDS_CACHE: OnceLock<Mutex<HashMap<PathBuf, Vec<(String, SoundP
     OnceLock::new();
 static CONFIG_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 
+pub fn strip_windows_verbatim_disk_prefix(path: PathBuf) -> PathBuf {
+    if let Some(raw) = path.to_str() {
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            if rest.as_bytes().get(1) == Some(&b':') {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    path
+}
+
+/// Resolve a built-in asset directory (such as `"assets/pets"` or `"assets/sounds"`)
+/// across bundled installs, Cargo/`tauri-build` output layouts, and dev checkouts.
+pub fn resolve_builtin_asset_dir(
+    resource_dir: Option<&Path>,
+    exe_dir: Option<&Path>,
+    manifest_dir: Option<&Path>,
+    relative_asset_dir: &str,
+) -> Option<PathBuf> {
+    let macos_bundle_resources = exe_dir
+        .and_then(Path::parent)
+        .map(|contents_dir| contents_dir.join("Resources").join(relative_asset_dir));
+    let candidates = [
+        resource_dir.map(|dir| dir.join(relative_asset_dir)),
+        exe_dir.map(|dir| dir.join(relative_asset_dir)),
+        macos_bundle_resources,
+        exe_dir.map(|dir| dir.join("build").join(relative_asset_dir)),
+        manifest_dir.map(|dir| dir.join(relative_asset_dir)),
+    ];
+
+    candidates
+        .into_iter()
+        .flatten()
+        .find(|candidate| candidate.is_dir())
+        .map(strip_windows_verbatim_disk_prefix)
+}
+
 /// Set the process-wide built-in pets directory. Called once at startup from `main.rs`
 /// with the Tauri resource path. Subsequent calls are silently ignored.
 pub fn set_builtin_pets_dir(path: PathBuf) {
-    let _ = BUILTIN_PETS_DIR.set(path);
+    let _ = BUILTIN_PETS_DIR.set(strip_windows_verbatim_disk_prefix(path));
 }
 
 pub fn builtin_pets_dir() -> Option<PathBuf> {
@@ -83,7 +120,7 @@ pub fn builtin_pets_dir() -> Option<PathBuf> {
 /// Set the process-wide built-in sound packs directory. Called once at startup from `main.rs`
 /// with the Tauri resource path. Subsequent calls are silently ignored.
 pub fn set_builtin_sounds_dir(path: PathBuf) {
-    let _ = BUILTIN_SOUNDS_DIR.set(path);
+    let _ = BUILTIN_SOUNDS_DIR.set(strip_windows_verbatim_disk_prefix(path));
 }
 
 pub fn builtin_sounds_dir() -> Option<PathBuf> {

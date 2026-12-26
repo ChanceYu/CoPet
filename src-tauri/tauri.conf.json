@@ -27,6 +27,7 @@
           0
         ],
         "decorations": false,
+        "shadow": false,
         "skipTaskbar": true,
         "focusable": false,
         "visibleOnAllWorkspaces": true

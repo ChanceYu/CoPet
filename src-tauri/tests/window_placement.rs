@@ -530,4 +530,42 @@ mod subject {
              Space; use keep_pet_window_on_top instead"
         );
     }
+
+    #[test]
+    fn pet_window_config_disables_native_shadow_from_initial_creation() {
+        let config = include_str!("../tauri.conf.json");
+        let pet_window_config = config
+            .split("\"label\": \"pet\"")
+            .nth(1)
+            .and_then(|rest| rest.split("\"label\": \"settings\"").next())
+            .expect("pet window config should be present before settings window config");
+
+        assert!(pet_window_config.contains("\"shadow\": false"));
+    }
+
+    #[test]
+    fn app_configures_builtin_assets_and_asset_protocol_scope_before_running_windows() {
+        let source = include_str!("../src/lib.rs");
+        let configure_fn = source
+            .split("fn configure_builtin_assets")
+            .nth(1)
+            .and_then(|rest| rest.split("fn init_builtin_dirs_from_exe").next())
+            .expect("configure_builtin_assets helper should exist");
+
+        assert!(
+            configure_fn.contains("asset_protocol_scope().allow_directory"),
+            "resolved built-in asset directories must be added to Tauri's asset protocol scope"
+        );
+
+        let after_build = source
+            .split(".build(tauri::generate_context!())")
+            .nth(1)
+            .and_then(|rest| rest.split("app.run(|app, event|").next())
+            .expect("run() should bind the built App before calling app.run(...)");
+
+        assert!(
+            after_build.contains("configure_builtin_assets(&app)"),
+            "built-in asset directories and asset protocol scope must be configured before app.run(...) creates windows on Windows"
+        );
+    }
 }
