@@ -541,8 +541,28 @@ pub fn sanitize_prompt_subject(raw: &str) -> Option<String> {
         current = strip_known_harness_blocks(inner);
     }
 
-    let collapsed = current.split_whitespace().collect::<Vec<_>>().join(" ");
+    let after_handoff = strip_t3_context_handoff_prefix(&current);
+    let collapsed = after_handoff
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     (!collapsed.is_empty()).then_some(collapsed)
+}
+
+fn strip_t3_context_handoff_prefix(input: &str) -> &str {
+    let trimmed = input.trim_start();
+    if !trimmed.starts_with("Context handoff (")
+        && !trimmed.starts_with("Provider context handoff.")
+    {
+        return input;
+    }
+
+    for marker in ["\nUser message:\n", "\r\nUser message:\r\n"] {
+        if let Some(idx) = trimmed.rfind(marker) {
+            return &trimmed[idx + marker.len()..];
+        }
+    }
+    input
 }
 
 fn strip_known_harness_blocks(input: &str) -> String {

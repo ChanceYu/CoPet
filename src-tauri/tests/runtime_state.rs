@@ -266,4 +266,11 @@ fn sanitize_prompt_subject_strips_t3_code_grok_and_cli_xml_wrappers() {
         sanitize_prompt_subject("Fix <Button variant='ghost'> alignment").as_deref(),
         Some("Fix <Button variant='ghost'> alignment")
     );
+
+    // 7. T3 Code cross-provider Context handoff envelope extracts trailing User message.
+    let handoff = "<t3_code_instructions>mode</t3_code_instructions>\n<user_request>\nContext handoff (delta_since_target_last_seen):\nProvider context handoff. Thread: 51cd1d74.\n\n[Historical user]\n简介当前项目\n\nUser message:\n修复 https://github.com/ChanceYu/CoPet/issues/3\n</user_request><runtime_info>T3</runtime_info>";
+    assert_eq!(
+        sanitize_prompt_subject(handoff).as_deref(),
+        Some("修复 https://github.com/ChanceYu/CoPet/issues/3")
+    );
 }
