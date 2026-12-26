@@ -493,3 +493,279 @@ impl BoundedEventQueue {
         self.events.pop_front()
     }
 }
+
+const USER_PROMPT_CONTAINER_TAGS: &[&str] =
+    &["user_request", "user-request", "user_query", "user-query"];
+
+const STRIP_BLOCK_TAGS: &[&str] = &[
+    "t3_code_instructions",
+    "t3_code_orchestration_instructions",
+    "runtime_info",
+    "pull_request_linking",
+    "workspace_folders",
+    "composer_selection",
+    "composer_before",
+    "composer_after",
+    "additional_metadata",
+    "system_message",
+    "context_summary",
+    "system-reminder",
+    "system_reminder",
+    "system_instruction",
+    "system_instructions",
+    "environment_context",
+    "permissions instructions",
+    "permissions_instructions",
+    "collaboration_mode",
+    "timestamp",
+    "current_datetime",
+    "attached_files",
+    "cursor_rules",
+    "open_and_recently_viewed_files",
+    "git_status",
+    "linter_errors",
+    "ide_opened_file",
+    "ide_selection",
+];
+
+/// Strips IDE / orchestrator XML instruction wrappers (such as T3 Code's
+/// `<t3_code_instructions>`, `<runtime_info>`, `<pull_request_linking>`, Cursor/Grok's
+/// `<timestamp>` + `<user_query>`, or Claude/Codex's `<system-reminder>` and
+/// `<environment_context>`) and extracts the human-authored prompt subject.
+pub fn sanitize_prompt_subject(raw: &str) -> Option<String> {
+    let mut current = strip_known_harness_blocks(raw);
+    for _ in 0..4 {
+        let Some(inner) = extract_outer_user_prompt_container(&current) else {
+            break;
+        };
+        current = strip_known_harness_blocks(inner);
+    }
+
+    let collapsed = current.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!collapsed.is_empty()).then_some(collapsed)
+}
+
+fn strip_known_harness_blocks(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut pos = 0;
+
+    while pos < bytes.len() {
+        if bytes[pos] == b'<' {
+            if let Some((dyn_tag, open_end)) = match_dynamic_harness_tag(input, pos) {
+                if let Some((_close_start, close_end)) = find_close_tag(bytes, open_end, dyn_tag) {
+                    out.push(' ');
+                    pos = close_end;
+                    continue;
+                }
+                return out;
+            }
+
+            let mut matched_strip = false;
+            for tag in STRIP_BLOCK_TAGS {
+                if let Some(open_end) = match_open_tag(bytes, pos, tag) {
+                    if let Some((_close_start, close_end)) = find_close_tag(bytes, open_end, tag) {
+                        out.push(' ');
+                        pos = close_end;
+                        matched_strip = true;
+                        break;
+                    }
+                    // Unclosed harness block (e.g. upstream truncated a large
+                    // `<t3_code_instructions>` header): discard to EOF rather than
+                    // leaking system instructions into the pet bubble.
+                    return out;
+                }
+                if let Some(close_end) = match_close_tag(bytes, pos, tag) {
+                    out.push(' ');
+                    pos = close_end;
+                    matched_strip = true;
+                    break;
+                }
+            }
+            if matched_strip {
+                continue;
+            }
+        }
+
+        let Some(ch) = input[pos..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        pos += ch.len_utf8();
+    }
+
+    out
+}
+
+fn extract_outer_user_prompt_container(input: &str) -> Option<&str> {
+    let bytes = input.as_bytes();
+    let mut blocks: Vec<&str> = Vec::new();
+    let mut active_tag: Option<&str> = None;
+    let mut depth: usize = 0;
+    let mut inner_start: usize = 0;
+    let mut pos: usize = 0;
+
+    while pos < bytes.len() {
+        if bytes[pos] == b'<' {
+            if let Some(tag) = active_tag {
+                if let Some(close_end) = match_close_tag(bytes, pos, tag) {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        blocks.push(&input[inner_start..pos]);
+                        active_tag = None;
+                    }
+                    pos = close_end;
+                    continue;
+                }
+                if is_at_line_start(bytes, pos) {
+                    if let Some(open_end) = match_open_tag(bytes, pos, tag) {
+                        depth += 1;
+                        pos = open_end;
+                        continue;
+                    }
+                }
+            } else if is_at_line_start(bytes, pos) {
+                if let Some((tag, open_end)) = match_any_container_open_tag(bytes, pos) {
+                    active_tag = Some(tag);
+                    depth = 1;
+                    inner_start = open_end;
+                    pos = open_end;
+                    continue;
+                }
+            }
+        }
+        pos += 1;
+    }
+
+    if let Some(last_block) = blocks.last().copied() {
+        return Some(last_block);
+    }
+    if depth > 0 && inner_start <= input.len() {
+        return Some(&input[inner_start..]);
+    }
+
+    // Fallback if a wrapper `<user_request>...</user_request>` was placed inline
+    // without a preceding newline (e.g. immediately after another tag).
+    for tag in USER_PROMPT_CONTAINER_TAGS {
+        let mut search_from = 0;
+        while search_from < bytes.len() {
+            let Some(rel_lt) = bytes[search_from..].iter().position(|&b| b == b'<') else {
+                break;
+            };
+            let idx = search_from + rel_lt;
+            if let Some(open_end) = match_open_tag(bytes, idx, tag) {
+                if let Some((close_start, _close_end)) = find_close_tag(bytes, open_end, tag) {
+                    return Some(&input[open_end..close_start]);
+                }
+            }
+            search_from = idx + 1;
+        }
+    }
+
+    None
+}
+
+fn match_any_container_open_tag<'a>(bytes: &[u8], pos: usize) -> Option<(&'static str, usize)> {
+    for tag in USER_PROMPT_CONTAINER_TAGS {
+        if let Some(open_end) = match_open_tag(bytes, pos, tag) {
+            return Some((*tag, open_end));
+        }
+    }
+    None
+}
+
+fn is_at_line_start(bytes: &[u8], pos: usize) -> bool {
+    let mut idx = pos;
+    while idx > 0 {
+        let prev = bytes[idx - 1];
+        if prev == b'\n' || prev == b'\r' {
+            return true;
+        }
+        if prev != b' ' && prev != b'\t' {
+            return false;
+        }
+        idx -= 1;
+    }
+    true
+}
+
+fn match_open_tag(bytes: &[u8], pos: usize, tag: &str) -> Option<usize> {
+    if bytes.get(pos) != Some(&b'<') {
+        return None;
+    }
+    let name_start = pos + 1;
+    let name_end = name_start.checked_add(tag.len())?;
+    if !bytes
+        .get(name_start..name_end)?
+        .eq_ignore_ascii_case(tag.as_bytes())
+    {
+        return None;
+    }
+    let next = *bytes.get(name_end)?;
+    if next != b'>' && !next.is_ascii_whitespace() {
+        return None;
+    }
+    let rel_gt = bytes[name_end..].iter().position(|&b| b == b'>')?;
+    Some(name_end + rel_gt + 1)
+}
+
+fn match_close_tag(bytes: &[u8], pos: usize, tag: &str) -> Option<usize> {
+    if bytes.get(pos..pos.checked_add(2)?) != Some(b"</") {
+        return None;
+    }
+    let name_start = pos + 2;
+    let name_end = name_start.checked_add(tag.len())?;
+    if !bytes
+        .get(name_start..name_end)?
+        .eq_ignore_ascii_case(tag.as_bytes())
+    {
+        return None;
+    }
+    let mut idx = name_end;
+    while bytes.get(idx).is_some_and(u8::is_ascii_whitespace) {
+        idx += 1;
+    }
+    if bytes.get(idx) == Some(&b'>') {
+        Some(idx + 1)
+    } else {
+        None
+    }
+}
+
+fn find_close_tag(bytes: &[u8], from: usize, tag: &str) -> Option<(usize, usize)> {
+    let mut idx = from;
+    while idx < bytes.len() {
+        if bytes[idx] == b'<' {
+            if let Some(end) = match_close_tag(bytes, idx, tag) {
+                return Some((idx, end));
+            }
+        }
+        idx += 1;
+    }
+    None
+}
+
+fn match_dynamic_harness_tag(input: &str, pos: usize) -> Option<(&str, usize)> {
+    let bytes = input.as_bytes();
+    if bytes.get(pos) != Some(&b'<') {
+        return None;
+    }
+    let name_start = pos + 1;
+    let rest = bytes.get(name_start..)?;
+    if rest.len() <= 8 || !rest[..8].eq_ignore_ascii_case(b"t3_code_") {
+        return None;
+    }
+    let mut name_len = 8;
+    while name_len < rest.len()
+        && (rest[name_len].is_ascii_alphanumeric() || matches!(rest[name_len], b'_' | b'-'))
+    {
+        name_len += 1;
+    }
+    let name_end = name_start + name_len;
+    let next = *bytes.get(name_end)?;
+    if next != b'>' && !next.is_ascii_whitespace() {
+        return None;
+    }
+    let rel_gt = bytes[name_end..].iter().position(|&b| b == b'>')?;
+    Some((&input[name_start..name_end], name_end + rel_gt + 1))
+}

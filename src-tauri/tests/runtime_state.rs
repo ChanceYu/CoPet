@@ -224,3 +224,46 @@ fn event_with_agent(agent: &str) -> RuntimeEvent {
         timestamp: None,
     }
 }
+
+#[test]
+fn sanitize_prompt_subject_strips_t3_code_grok_and_cli_xml_wrappers() {
+    use copet_lib::runtime_state::sanitize_prompt_subject;
+
+    // 1. Standard T3 Code ACP / orchestration wrapped prompt with trailing runtime_info.
+    let t3_wrapped = "<t3_code_instructions>\n## T3 Code interaction mode: Default\nPrefer making reasonable assumptions.\n</t3_code_instructions>\n\n<user_request>\n简单介绍当前项目，不改任何文件\n</user_request><runtime_info>In case you're asked: you are running in T3 Code.</runtime_info>";
+    assert_eq!(
+        sanitize_prompt_subject(t3_wrapped).as_deref(),
+        Some("简单介绍当前项目，不改任何文件")
+    );
+
+    // 2. Nested <USER_REQUEST> + <user_request>, multiple queued messages, and literal `<t3_code` in user text.
+    let multi_queued = "<USER_REQUEST>\n<t3_code_instructions>...</t3_code_instructions>\n<user_request>\n提交并推送\n</user_request>\n</USER_REQUEST>\n<USER_REQUEST>\n<t3_code_future_banner>ignore</t3_code_future_banner>\n<user_request>\n先不提交和推送，先解决：消息内文本不要出现<t3_code 这种\n</user_request><runtime_info>meta</runtime_info>\n</USER_REQUEST>\n<ADDITIONAL_METADATA>time</ADDITIONAL_METADATA>";
+    assert_eq!(
+        sanitize_prompt_subject(multi_queued).as_deref(),
+        Some("先不提交和推送，先解决：消息内文本不要出现<t3_code 这种")
+    );
+
+    // 3. Grok Build / Cursor <timestamp> + <user_query> wrapper.
+    let grok_wrapped = "<timestamp>Friday, Dec 25, 2026, 10:25 PM (UTC+8)</timestamp>\n<user_query>\n修复窗口置顶逻辑\n</user_query>";
+    assert_eq!(
+        sanitize_prompt_subject(grok_wrapped).as_deref(),
+        Some("修复窗口置顶逻辑")
+    );
+
+    // 4. Claude / Codex system-reminder & environment_context without user_request container.
+    let cli_wrapped = "<environment_context>\n  <cwd>/repo</cwd>\n</environment_context>\n<permissions instructions>sandbox</permissions instructions>\n<system-reminder>follow AGENTS.md</system-reminder>\nRun cargo test";
+    assert_eq!(
+        sanitize_prompt_subject(cli_wrapped).as_deref(),
+        Some("Run cargo test")
+    );
+
+    // 5. Truncated unclosed `<t3_code_instructions>` yields None so runtime falls back to "Thinking...".
+    let truncated = "<t3_code_instructions>\n## T3 Code interaction mode: Default\ntruncated...";
+    assert_eq!(sanitize_prompt_subject(truncated), None);
+
+    // 6. Plain user JSX / generics stay intact.
+    assert_eq!(
+        sanitize_prompt_subject("Fix <Button variant='ghost'> alignment").as_deref(),
+        Some("Fix <Button variant='ghost'> alignment")
+    );
+}

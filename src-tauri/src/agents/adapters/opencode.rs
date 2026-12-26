@@ -326,14 +326,29 @@ function normalizeToolInput(input) {
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+function sanitizePromptText(raw) {
+  if (typeof raw !== "string") return undefined;
+  let text = raw.replace(
+    /<(t3_code_[a-z0-9_-]+|runtime_info|pull_request_linking|workspace_f[o]lders|composer_selection|composer_before|composer_after|additional_metadata|system_message|context_summary|system-reminder|system_reminder|system_instruction|environment_context|timestamp)\b[^>]*>[\s\S]*?(<\/\1\s*>|$)/gi,
+    " ",
+  );
+  const reqMatches = [...text.matchAll(/<(?:user_request|user-request|user_query|user-query)\b[^>]*>([\s\S]*?)<\/(?:user_request|user-request|user_query|user-query)\s*>/gi)];
+  if (reqMatches.length > 0) {
+    text = reqMatches[reqMatches.length - 1][1];
+  }
+  text = text.replace(/\s+/g, " ").trim();
+  return text ? text.slice(0, 240) : undefined;
+}
+
 function extractPromptText(event) {
   if (!event || typeof event !== "object") return undefined;
-  if (typeof event.prompt === "string" && event.prompt.trim()) return event.prompt.trim();
-  if (typeof event.text === "string" && event.text.trim()) return event.text.trim();
+  if (typeof event.prompt === "string" && event.prompt.trim()) return sanitizePromptText(event.prompt);
+  if (typeof event.text === "string" && event.text.trim()) return sanitizePromptText(event.text);
   if (Array.isArray(event.parts)) {
     for (const part of event.parts) {
       if (part && part.type === "text" && typeof part.text === "string" && part.text.trim()) {
-        return part.text.trim();
+        const cleaned = sanitizePromptText(part.text);
+        if (cleaned) return cleaned;
       }
     }
   }

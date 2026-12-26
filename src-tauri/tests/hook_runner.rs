@@ -280,7 +280,7 @@ fn t3_code_cursor_sdk_bridge_attributes_events_to_grok_without_duplicate_cursor_
     let t3_prompt = evaluate_hook(
         "grok-t3",
         "beforeSubmitPrompt",
-        br#"{"conversation_id":"t3-conv-1","prompt":"explain architecture"}"#,
+        br#"{"conversation_id":"t3-conv-1","prompt":"<t3_code_instructions>\n## T3 Code interaction mode: Default\n</t3_code_instructions>\n\n<user_request>\nexplain architecture\n</user_request><runtime_info>T3</runtime_info>"}"#,
         &t3_grok_sdk_env,
     );
     assert_eq!(t3_prompt.stdout, r#"{"continue":true}"#);
@@ -288,6 +288,10 @@ fn t3_code_cursor_sdk_bridge_attributes_events_to_grok_without_duplicate_cursor_
     assert_eq!(t3_prompt_event.agent, "grok");
     assert_eq!(t3_prompt_event.kind, "user.prompt");
     assert_eq!(t3_prompt_event.session_id.as_deref(), Some("t3-conv-1"));
+    assert_eq!(
+        t3_prompt_event.tool_input,
+        Some(json!({ "subject": "explain architecture" }))
+    );
 
     let t3_tool = evaluate_hook(
         "grok-t3",

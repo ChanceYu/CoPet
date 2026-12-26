@@ -15,8 +15,8 @@ use std::{
 use crate::{
     diagnostics::RotatingLog,
     runtime_state::{
-        agent_display_name, classify_tool, normalize_runtime_event, DerivedPetState,
-        EventStateEngine, RuntimeEvent, TokenBucket, ToolCategory,
+        agent_display_name, classify_tool, normalize_runtime_event, sanitize_prompt_subject,
+        DerivedPetState, EventStateEngine, RuntimeEvent, TokenBucket, ToolCategory,
     },
 };
 
@@ -842,8 +842,14 @@ fn format_tool_failure_message(
 fn subject_message(prefix: &str, tool_input: Option<&serde_json::Value>) -> Option<String> {
     string_field(tool_input, "subject")
         .or_else(|| string_field(tool_input, "prompt"))
-        .map(compact_whitespace)
-        .filter(|subject| !subject.is_empty())
+        .and_then(|raw| {
+            if prefix == "Thinking" {
+                sanitize_prompt_subject(raw)
+            } else {
+                let compacted = compact_whitespace(raw);
+                (!compacted.is_empty()).then_some(compacted)
+            }
+        })
         .map(|subject| format!("{prefix}: {}", clip(&subject, 56)))
 }
 

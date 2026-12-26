@@ -8,9 +8,10 @@ use std::{
 
 use serde_json::{json, Map, Value};
 
-use crate::runtime_state::RuntimeEvent;
+use crate::runtime_state::{sanitize_prompt_subject, RuntimeEvent};
 
 const MAX_STDIN_BYTES: usize = 256 * 1024;
+const MAX_PROMPT_SUBJECT_CHARS: usize = 240;
 const EVENTS_PATH: &str = "/v1/events";
 const LOOPBACK_TIMEOUT: Duration = Duration::from_millis(200);
 
@@ -218,8 +219,7 @@ fn evaluate_antigravity(cli_event: &str, root: &Value) -> Option<RuntimeEvent> {
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
             if invocation_num == 0 {
-                let tool_input = str_field(root, &["lastUserInput", "prompt"])
-                    .map(|subject| json!({ "subject": subject }));
+                let tool_input = prompt_subject_input(root, &["lastUserInput", "prompt"]);
                 Some(build_event(
                     "antigravity",
                     "user.prompt",
@@ -326,8 +326,7 @@ fn evaluate_codex(cli_event: &str, root: &Value) -> Option<RuntimeEvent> {
     let session_id = str_field(root, &["session_id", "thread_id", "sessionId"]).map(str::to_string);
     match cli_event {
         "UserPromptSubmit" | "user.prompt" => {
-            let tool_input =
-                str_field(root, &["prompt", "subject"]).map(|prompt| json!({ "subject": prompt }));
+            let tool_input = prompt_subject_input(root, &["prompt", "subject"]);
             Some(build_event(
                 "codex",
                 "user.prompt",
@@ -407,8 +406,7 @@ fn evaluate_claude_code(cli_event: &str, root: &Value) -> Option<RuntimeEvent> {
     let session_id = str_field(root, &["session_id", "sessionId"]).map(str::to_string);
     match cli_event {
         "UserPromptSubmit" | "user.prompt" => {
-            let tool_input =
-                str_field(root, &["prompt", "subject"]).map(|prompt| json!({ "subject": prompt }));
+            let tool_input = prompt_subject_input(root, &["prompt", "subject"]);
             Some(build_event(
                 "claude-code",
                 "user.prompt",
@@ -500,8 +498,7 @@ fn evaluate_grok(cli_event: &str, root: &Value, env_ctx: &HookEnvContext) -> Opt
         .or_else(|| env_ctx.grok_session_id.clone());
     match cli_event {
         "UserPromptSubmit" | "user_prompt_submit" | "user.prompt" => {
-            let tool_input =
-                str_field(root, &["prompt", "subject"]).map(|prompt| json!({ "subject": prompt }));
+            let tool_input = prompt_subject_input(root, &["prompt", "subject"]);
             Some(build_event(
                 "grok",
                 "user.prompt",
@@ -593,8 +590,7 @@ fn evaluate_cursor_like(target_agent: &str, cli_event: &str, root: &Value) -> Op
     .map(str::to_string);
     match cli_event {
         "beforeSubmitPrompt" | "user.prompt" => {
-            let tool_input =
-                str_field(root, &["prompt", "subject"]).map(|prompt| json!({ "subject": prompt }));
+            let tool_input = prompt_subject_input(root, &["prompt", "subject"]);
             Some(build_event(
                 target_agent,
                 "user.prompt",
@@ -656,8 +652,7 @@ fn evaluate_copilot(cli_event: &str, root: &Value) -> Option<RuntimeEvent> {
     let session_id = str_field(root, &["sessionId", "session_id"]).map(str::to_string);
     match cli_event {
         "userPromptSubmitted" | "user.prompt" => {
-            let tool_input = str_field(root, &["prompt", "initialPrompt", "subject"])
-                .map(|prompt| json!({ "subject": prompt }));
+            let tool_input = prompt_subject_input(root, &["prompt", "initialPrompt", "subject"]);
             Some(build_event(
                 "copilot",
                 "user.prompt",
@@ -869,6 +864,13 @@ fn build_event(
         session_id: session_id.filter(|id| !id.trim().is_empty()),
         timestamp: None,
     }
+}
+
+fn prompt_subject_input(root: &Value, keys: &[&str]) -> Option<Value> {
+    let raw = str_field(root, keys)?;
+    let cleaned = sanitize_prompt_subject(raw)?;
+    let clipped: String = cleaned.chars().take(MAX_PROMPT_SUBJECT_CHARS).collect();
+    Some(json!({ "subject": clipped }))
 }
 
 fn str_field<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {

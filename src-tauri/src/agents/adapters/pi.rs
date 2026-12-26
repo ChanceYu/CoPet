@@ -176,11 +176,25 @@ function stringField(value: unknown, keys: string[]): string | undefined {
   return undefined;
 }
 
+function sanitizePromptText(raw: string): string | undefined {
+  let text = raw.replace(
+    /<(t3_code_[a-z0-9_-]+|runtime_info|pull_request_linking|workspace_f[o]lders|composer_selection|composer_before|composer_after|additional_metadata|system_message|context_summary|system-reminder|system_reminder|system_instruction|environment_context|timestamp)\b[^>]*>[\s\S]*?(<\/\1\s*>|$)/gi,
+    " ",
+  );
+  const reqMatches = [...text.matchAll(/<(?:user_request|user-request|user_query|user-query)\b[^>]*>([\s\S]*?)<\/(?:user_request|user-request|user_query|user-query)\s*>/gi)];
+  if (reqMatches.length > 0) {
+    text = reqMatches[reqMatches.length - 1][1];
+  }
+  text = text.replace(/\s+/g, " ").trim();
+  return text ? text.slice(0, 240) : undefined;
+}
+
 function extractToolInput(kind: string, nativeEvent: ExtensionEvent): Record<string, string> | undefined {
   const out: Record<string, string> = {};
   if (kind === "user.prompt") {
     const prompt = stringField(nativeEvent, ["prompt", "message", "text"]);
-    if (prompt) out.subject = prompt;
+    const cleaned = prompt ? sanitizePromptText(prompt) : undefined;
+    if (cleaned) out.subject = cleaned;
   }
 
   const rawInput =
