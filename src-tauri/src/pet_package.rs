@@ -80,6 +80,12 @@ pub struct PetManifest {
 }
 
 impl PetManifest {
+    fn sprite_pixel_ratio(&self) -> Option<u32> {
+        let ratio = self.copet.as_ref()?.sprite_pixel_ratio?;
+        (ratio > 1 && self.frame_width % ratio == 0 && self.frame_height % ratio == 0)
+            .then_some(ratio)
+    }
+
     fn resolved_grid_rows(&self) -> u32 {
         self.grid_rows.unwrap_or_else(|| {
             if self.sprite_version_number == Some(2) {
@@ -94,6 +100,8 @@ impl PetManifest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CoPetMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sprite_pixel_ratio: Option<u32>,
     #[serde(default)]
     pub sound: Option<PetSounds>,
     #[serde(flatten)]
@@ -148,6 +156,8 @@ pub struct PetSummary {
     pub slug: String,
     pub display_name: String,
     pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sprite_pixel_ratio: Option<u32>,
     pub frame_width: u32,
     pub frame_height: u32,
     pub grid_columns: u32,
@@ -168,6 +178,9 @@ pub struct PetPackage {
 impl PetPackage {
     pub fn summary(self, namespace: PetNamespace, storage_id: &str) -> PetSummary {
         let grid_rows = self.manifest.resolved_grid_rows();
+        // The manifest uses texture pixels. Window layout and animation offsets use CSS pixels.
+        let sprite_pixel_ratio = self.manifest.sprite_pixel_ratio();
+        let ratio = sprite_pixel_ratio.unwrap_or(1);
         let slug = if self.manifest.slug.is_empty() {
             storage_id.to_string()
         } else {
@@ -179,8 +192,9 @@ impl PetPackage {
             slug,
             display_name: self.manifest.display_name,
             description: self.manifest.description,
-            frame_width: self.manifest.frame_width,
-            frame_height: self.manifest.frame_height,
+            sprite_pixel_ratio,
+            frame_width: self.manifest.frame_width / ratio,
+            frame_height: self.manifest.frame_height / ratio,
             grid_columns: self.manifest.grid_columns,
             grid_rows,
             built_in: matches!(namespace, PetNamespace::System),

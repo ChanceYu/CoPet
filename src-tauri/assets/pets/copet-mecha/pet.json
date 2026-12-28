@@ -2,5 +2,10 @@
   "id": "copet-mecha",
   "displayName": "CoPet Mecha",
   "description": "A charming ruby-red mecha CoPet with ice-blue energy accents and dynamic robotic flair.",
-  "spritesheetPath": "spritesheet.webp"
+  "spritesheetPath": "spritesheet.webp",
+  "frameWidth": 384,
+  "frameHeight": 416,
+  "copet": {
+    "spritePixelRatio": 2
+  }
 }

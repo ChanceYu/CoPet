@@ -88,6 +88,50 @@ fn list_pets_returns_user_imports_alongside_builtins() {
 }
 
 #[test]
+fn high_resolution_pets_keep_their_logical_frame_size() {
+    let temp = tempfile::tempdir().unwrap();
+    let pets = make_store(&temp).list_pets().unwrap();
+    for id in [
+        PRIMARY_BUILTIN_PET_ID,
+        SECONDARY_BUILTIN_PET_ID,
+        TERTIARY_BUILTIN_PET_ID,
+    ] {
+        let pet = pets
+            .iter()
+            .find(|p| p.id == format!("system:{id}"))
+            .unwrap();
+        assert_eq!((pet.frame_width, pet.frame_height), (192, 208));
+        assert_eq!((pet.grid_columns, pet.grid_rows), (8, 9));
+        assert_eq!(serde_json::to_value(pet).unwrap()["spritePixelRatio"], 2);
+    }
+    let other = pets.iter().find(|p| p.id == "system:dragon").unwrap();
+    assert_eq!((other.frame_width, other.frame_height), (192, 208));
+    assert!(other.sprite_pixel_ratio.is_none());
+}
+
+#[test]
+fn invalid_pixel_ratios_cannot_zero_or_truncate_imported_frames() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = ConfigStore::new(temp.path());
+    for ratio in [0, 1, 3] {
+        let dir = store.pets_dir().join(format!("pet-{ratio}"));
+        fs::create_dir_all(&dir).unwrap();
+        let manifest = serde_json::json!({
+            "id": format!("pet-{ratio}"), "displayName": "Custom",
+            "frameWidth": 384, "frameHeight": 416, "copet": {"spritePixelRatio": ratio}
+        });
+        fs::write(dir.join("pet.json"), manifest.to_string()).unwrap();
+        fs::write(dir.join("spritesheet.webp"), b"sprite").unwrap();
+    }
+    let pets = store.list_pets().unwrap();
+    assert_eq!(pets.len(), 3);
+    for pet in pets {
+        assert_eq!((pet.frame_width, pet.frame_height), (384, 416));
+        assert!(pet.sprite_pixel_ratio.is_none());
+    }
+}
+
+#[test]
 fn list_pets_infers_eleven_rows_for_v2_spritesheets() {
     let temp = tempfile::tempdir().unwrap();
     let store = make_store(&temp);

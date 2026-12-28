@@ -44,6 +44,7 @@ export type PetSummary = {
   slug: string;
   displayName: string;
   description: string;
+  spritePixelRatio?: number;
   frameWidth: number;
   frameHeight: number;
   gridColumns: number;

@@ -49,6 +49,7 @@ export function PetSprite({
       style={
         {
           "--pet-scale": scale,
+          "--sprite-rendering": (pet.spritePixelRatio ?? 1) > 1 ? "auto" : "pixelated",
           "--frame-width": `${pet.frameWidth}px`,
           "--frame-height": `${pet.frameHeight}px`,
           "--scaled-frame-width": `${pet.frameWidth * scale}px`,

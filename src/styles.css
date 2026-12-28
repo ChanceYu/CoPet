@@ -2589,7 +2589,7 @@ select {
   overflow: hidden;
   transform-origin: center;
   transition: none;
-  image-rendering: pixelated;
+  image-rendering: var(--sprite-rendering, pixelated);
   filter: drop-shadow(4px 0 3px hsl(var(--foreground) / 0.18));
 }
 
@@ -2606,7 +2606,6 @@ select {
   transform: scale(var(--pet-scale));
   transform-origin: center;
   transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
-  image-rendering: pixelated;
 }
 
 .pet-sprite[data-animated="false"] {
