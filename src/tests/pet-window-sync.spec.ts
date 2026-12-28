@@ -1722,3 +1722,234 @@ test("clicking the x icon on an agent message temporarily hides it on the page",
   await expect(page.getByTestId("pet-agent-message")).toHaveCount(0);
   expect(harness.calls.some((call) => call.command === "dismiss_agent_message")).toBe(false);
 });
+
+test("changing agent messages repeatedly keeps the bottom-right pet position anchored without downward drift", async ({
+  browser,
+}) => {
+  const monitor = {
+    name: "Primary",
+    position: { x: 0, y: 0 },
+    scaleFactor: 1,
+    size: { width: 1920, height: 1080 },
+    workArea: {
+      position: { x: 0, y: 0 },
+      size: { width: 1920, height: 1080 },
+    },
+  };
+  const initialSize = { width: 164, height: 189 };
+  const resetMargin = 200;
+  const harness = await createAppHarness(browser, {
+    monitor,
+    scaleFactor: 1,
+    windowPositions: {
+      pet: {
+        x: monitor.size.width - initialSize.width - resetMargin,
+        y: monitor.size.height - initialSize.height - resetMargin,
+      },
+    },
+    windowSizes: {
+      pet: initialSize,
+    },
+    state: {
+      currentPetId: copet.id,
+      pets: [copet],
+      onboardingComplete: false,
+      petWindowSize: 40,
+      agentMessageDisplay: "all",
+    },
+  });
+
+  const page = await harness.openPage("pet");
+  await expect(page.getByRole("img", { name: "CoPet" })).toBeVisible();
+  await expect
+    .poll(() => harness.invocations("plugin:window|set_position").length)
+    .toBeGreaterThan(0);
+  // Wait for the initial reset-position anchor window (250ms) to release into
+  // steady-state content resizing.
+  await page.waitForTimeout(300);
+
+  const baselinePosition = physicalSetPosition(
+    harness.invocations("plugin:window|set_position").at(-1)!,
+  )?.Physical;
+  const baselineSize = logicalSetSize(
+    harness.invocations("plugin:window|set_size").at(-1)!,
+  )?.Logical;
+  expect(baselinePosition).toBeTruthy();
+  expect(baselineSize).toBeTruthy();
+  const baselineBottomY = baselinePosition!.y + baselineSize!.height;
+
+  const messageFrames = [
+    [
+      {
+        agent: "codex",
+        displayName: "Codex",
+        text: "Thinking...",
+        updatedAtMs: 100,
+      },
+    ],
+    [
+      {
+        agent: "codex",
+        displayName: "Codex",
+        text: "Editing src/components/SettingsPreferencesSection.tsx and running verification checks",
+        updatedAtMs: 200,
+      },
+    ],
+    [
+      {
+        agent: "codex",
+        displayName: "Codex",
+        text: "Running command",
+        updatedAtMs: 300,
+      },
+      {
+        agent: "claude-code",
+        displayName: "Claude Code",
+        text: "Inspecting window placement behavior across message updates",
+        updatedAtMs: 310,
+      },
+    ],
+    [
+      {
+        agent: "codex",
+        displayName: "Codex",
+        text: "Done",
+        updatedAtMs: 400,
+      },
+    ],
+    [],
+  ];
+
+  // Run multiple full cycles of short, wrapped 2-line, multi-agent, and empty
+  // message states to exercise odd/even width and height transitions.
+  for (let cycle = 0; cycle < 4; cycle += 1) {
+    for (const messages of messageFrames) {
+      const setSizeBefore = harness.invocations("plugin:window|set_size").length;
+      const setPositionBefore = harness.invocations("plugin:window|set_position").length;
+
+      await harness.emitRuntimeUpdate(page, {
+        currentState: {
+          state: messages.length > 0 ? "running" : "idle",
+          sinceMs: 100 + cycle * 1000,
+          idleAfterMs: messages.length > 0 ? 1600 : null,
+        },
+        messages,
+      });
+
+      await expect(page.getByTestId("pet-agent-message")).toHaveCount(messages.length);
+      await expect
+        .poll(() => harness.invocations("plugin:window|set_position").length)
+        .toBeGreaterThan(setPositionBefore);
+
+      // Each message update should resize directly to its target size without a
+      // multi-step width cascade.
+      expect(
+        harness.invocations("plugin:window|set_size").length - setSizeBefore,
+      ).toBe(1);
+
+      const currentPos = physicalSetPosition(
+        harness.invocations("plugin:window|set_position").at(-1)!,
+      )?.Physical;
+      const currentSize = logicalSetSize(
+        harness.invocations("plugin:window|set_size").at(-1)!,
+      )?.Logical;
+      expect(currentPos).toBeTruthy();
+      expect(currentSize).toBeTruthy();
+      expect(currentSize!.width).toBe(180);
+      expect(currentPos!.y + currentSize!.height).toBe(baselineBottomY);
+    }
+  }
+
+  const finalPosition = physicalSetPosition(
+    harness.invocations("plugin:window|set_position").at(-1)!,
+  )?.Physical;
+  expect(finalPosition).toEqual(baselinePosition);
+});
+
+test("dragging the pet updates the anchor used by subsequent agent message resizes", async ({
+  browser,
+}) => {
+  const harness = await createAppHarness(browser, {
+    scaleFactor: 1,
+    windowPositions: {
+      pet: { x: 1200, y: 700 },
+    },
+    windowSizes: {
+      pet: { width: 180, height: 150 },
+    },
+    state: {
+      currentPetId: copet.id,
+      pets: [copet],
+      onboardingComplete: false,
+      petWindowSize: 40,
+      agentMessageDisplay: "all",
+    },
+  });
+
+  const page = await harness.openPage("pet");
+  await expect(page.getByRole("img", { name: "CoPet" })).toBeVisible();
+  await expect
+    .poll(() => harness.invocations("plugin:window|set_size").length)
+    .toBeGreaterThan(0);
+  await page.waitForTimeout(300);
+
+  const settledSize = logicalSetSize(
+    harness.invocations("plugin:window|set_size").at(-1)!,
+  )?.Logical;
+  expect(settledSize).toBeTruthy();
+
+  // Simulate user dragging the pet window to a new screen location (even by a
+  // small offset) before new agent messages arrive.
+  const draggedPosition = { x: 420, y: 510 };
+  await page.locator("main.pet-window").dispatchEvent("pointerdown", {
+    button: 0,
+    clientX: 40,
+    clientY: 40,
+    pointerId: 1,
+    pointerType: "mouse",
+  });
+  await page.evaluate((pos) => {
+    return window.__TAURI_INTERNALS__.invoke("plugin:window|set_position", {
+      value: { Physical: pos },
+    });
+  }, draggedPosition);
+  await page.dispatchEvent("body", "pointerup", {
+    clientX: 40,
+    clientY: 40,
+    pointerId: 1,
+    pointerType: "mouse",
+  });
+
+  const setPositionBeforeMessage =
+    harness.invocations("plugin:window|set_position").length;
+  await harness.emitRuntimeUpdate(page, {
+    currentState: { state: "running", sinceMs: 500, idleAfterMs: 1600 },
+    messages: [
+      {
+        agent: "codex",
+        displayName: "Codex",
+        text: "Reading src/PetWindow.tsx and verifying dragged anchor stability",
+        updatedAtMs: 500,
+      },
+    ],
+  });
+
+  await expect
+    .poll(() => harness.invocations("plugin:window|set_position").length)
+    .toBeGreaterThan(setPositionBeforeMessage);
+
+  const resizedPosition = physicalSetPosition(
+    harness.invocations("plugin:window|set_position").at(-1)!,
+  )?.Physical;
+  const resizedSize = logicalSetSize(
+    harness.invocations("plugin:window|set_size").at(-1)!,
+  )?.Logical;
+  expect(resizedPosition).toBeTruthy();
+  expect(resizedSize).toBeTruthy();
+  expect(resizedPosition!.y + resizedSize!.height).toBe(
+    draggedPosition.y + settledSize!.height,
+  );
+  expect(resizedPosition!.x).toBe(
+    Math.round(draggedPosition.x + settledSize!.width / 2 - resizedSize!.width / 2),
+  );
+});

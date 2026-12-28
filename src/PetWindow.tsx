@@ -37,6 +37,7 @@ import { agentSoundKeyForPetState, usePetSounds } from "./hooks/usePetSounds";
 import { createTranslator } from "./lib/i18n";
 import type { AgentMessage, PetWindowSize } from "./lib/appTypes";
 import {
+  clearPetWindowResizeAnchor,
   defaultPetWindowSize,
   maxPetWindowLogicalDimensions,
   petWindowPadding,
@@ -44,6 +45,7 @@ import {
   petWindowSizeSliderDragEvent,
   petWindowSizeSliderResizeDelayMs,
   petWindowStackContentSize,
+  resizeCurrentPetWindowFromBottomCenter,
   resizeCurrentPetWindowFromCenter,
   resizeCurrentPetWindowToResetPosition,
 } from "./lib/petWindowUi";
@@ -170,7 +172,7 @@ export function PetWindow() {
       : fitPetScale;
 
   const resizeToStack = (
-    anchor: "center" | "resetPosition" = "center",
+    anchor: "bottomCenter" | "center" | "resetPosition" = "bottomCenter",
     force = false,
   ) => {
     if (sliderDraggingRef.current || !stackRef.current) {
@@ -179,15 +181,19 @@ export function PetWindow() {
     const nextSize = petWindowStackContentSize(stackRef.current);
     if (
       !force &&
-      anchor === "center" &&
+      anchor !== "resetPosition" &&
       Math.round(window.innerWidth) === nextSize.width &&
       Math.round(window.innerHeight) === nextSize.height
     ) {
       return Promise.resolve();
     }
-    return anchor === "resetPosition"
-      ? resizeCurrentPetWindowToResetPosition(nextSize)
-      : resizeCurrentPetWindowFromCenter(nextSize);
+    if (anchor === "resetPosition") {
+      return resizeCurrentPetWindowToResetPosition(nextSize);
+    }
+    if (anchor === "center") {
+      return resizeCurrentPetWindowFromCenter(nextSize);
+    }
+    return resizeCurrentPetWindowFromBottomCenter(nextSize);
   };
 
   const petMenuAnchor = () =>
@@ -269,12 +275,13 @@ export function PetWindow() {
     // A reset-position resize here would setSize() to the new stack content
     // size (now including agent messages) and shift window-left to keep the
     // right edge against the monitor, visually nudging the centered pet to
-    // the left. After this single skip, later resizes use the "center"
-    // anchor and stay stable.
+    // the left. After this single skip, later resizes use the "bottomCenter"
+    // anchor so the pet stays planted while messages expand upward.
     if (
       startupHadOverrideRef.current &&
       initialContentResizePendingRef.current
     ) {
+      clearPetWindowResizeAnchor();
       initialContentResizePendingRef.current = false;
       startupHadOverrideRef.current = false;
       return;
@@ -284,7 +291,7 @@ export function PetWindow() {
       const anchor =
         initialContentResizePendingRef.current && stackRef.current
           ? "resetPosition"
-          : "center";
+          : "bottomCenter";
       if (anchor === "resetPosition" && initialContentResizeReleaseTimerRef.current === null) {
         initialContentResizeReleaseTimerRef.current = window.setTimeout(() => {
           initialContentResizePendingRef.current = false;
@@ -331,7 +338,7 @@ export function PetWindow() {
       }
       frameId = window.requestAnimationFrame(() => {
         frameId = null;
-        void resizeToStack("center");
+        void resizeToStack("bottomCenter");
       });
     });
     observer.observe(stackNode);
@@ -345,6 +352,7 @@ export function PetWindow() {
 
   useEffect(() => {
     return () => {
+      clearPetWindowResizeAnchor();
       if (initialContentResizeReleaseTimerRef.current !== null) {
         window.clearTimeout(initialContentResizeReleaseTimerRef.current);
       }
@@ -422,6 +430,9 @@ export function PetWindow() {
   }, []);
 
   const handlePointerDown = (event: ReactPointerEvent<HTMLElement>) => {
+    if (event.button === 0 && !(event.target as Element | null)?.closest?.("button")) {
+      clearPetWindowResizeAnchor();
+    }
     motionHandlers.onPointerDown(event);
   };
 
@@ -456,6 +467,7 @@ export function PetWindow() {
       >
         <div
           className="pet-window-stack"
+          data-anchor={sliderScaleLock !== null ? "center" : "bottom"}
           data-fit-pet={displayedAgentMessages.length === 0}
           ref={stackRef}
           style={
