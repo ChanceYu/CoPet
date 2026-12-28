@@ -73,7 +73,7 @@ jobs:
         include:
           # macOS: `target` is the synthetic Tauri triple; `rust-targets` is what rustup
           # actually installs. The universal build lipos x86_64 + aarch64 darwin together.
-          - os: macos-15
+          - os: macos-26
             target: universal-apple-darwin
             rust-targets: aarch64-apple-darwin,x86_64-apple-darwin
             bundles: dmg
