@@ -1,4 +1,4 @@
 interface:
   display_name: "CoPet Gen"
-  short_description: "Create CoPet pet packages"
-  default_prompt: "Use $copet-gen to create a CoPet pet package and install it into the CoPet app, using hatch-pet subagents as needed."
+  short_description: "Create, check and install a custom CoPet pet"
+  default_prompt: "Use $copet-gen to make and install a CoPet pet from my description or reference image, then show me a preview."

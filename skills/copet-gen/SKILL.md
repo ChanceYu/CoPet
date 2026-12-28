@@ -1,84 +1,44 @@
 ---
 name: copet-gen
-description: Use when generating a custom pet for the CoPet app from a concept, image, brand, mascot, or visual prompt, and the finished hatch-pet package must be installed into $HOME/.copet/pets with collision-safe pet ids.
+description: Create and install a CoPet desktop pet from a description, photo or mascot, or resume a finished hatch-pet run. Use for 自定义 CoPet 桌宠、照片生成宠物、继续安装宠物. For a matching sound pack also use copet-sound when requested. Skip audio-only and ordinary image requests.
 ---
 
 # CoPet Gen
 
-## Overview
+Generate in Codex with [hatch-pet](https://github.com/openai/skills/tree/main/skills/.curated/hatch-pet). Its image tools and visual reviewers own the artwork, animation, repairs and QA. This skill owns naming and installation of the completed package.
 
-Create one CoPet pet package under `$HOME/.copet/pets/<pet-id>/` by delegating pet generation to `$hatch-pet`, then copying the finished package into CoPet's app config directory.
+## Route the request
 
-This Skill does not generate sprites, assemble atlases, run visual QA, or repair pet rows directly. `$hatch-pet` owns the full pet generation workflow.
+- Use the user's language. Keep their display name, including Chinese, separate from the storage ID. Infer missing creative details from the references and request.
+- For a combined pet and sound request, agree on one short character brief in context (name, species or material, size, markings, personality, energy and motion). Pass that brief to [copet-sound](https://github.com/ChanceYu/CoPet/tree/main/skills/copet-sound) separately. Each package installs independently. Do not embed audio or change the active selection.
+- For a retry, locate this run's `qa/run-summary.json` or the completed package supplied by the user. Skip generation when only installation remains. For incomplete artwork, resume the original hatch run at the failed row.
+- Show progress at meaningful milestones in the user's language. Extend hatch-pet's progress with CoPet validation and installation.
 
-Using `$copet-gen` is explicit permission to use the subagents and lightweight workers required by `$hatch-pet`. Do not downgrade to main-session sequential generation solely because `$hatch-pet` delegates visual jobs.
+## Resolve tools
 
-**Codex only.** `copet-gen` delegates pet generation to `$hatch-pet`, which in turn delegates image generation to `$imagegen`. `$imagegen`'s default path is Codex's built-in `image_gen` tool, so this Skill must run inside Codex. Claude Code, Cursor, and other agents do not ship the required tool and are not supported.
+Set `GEN` to the absolute directory containing **this** SKILL.md. Run the commands below from any working directory. Resolve `PY` to a working Python 3 executable (try `python3`, then `python`, or `py -3` on Windows). Check Pillow WebP support. With uv available, an isolated prefix for all Python commands is `uv run --no-project --with pillow --with pypinyin python -B`. Use it in place of `"$PY" -B` if needed.
 
-## Required Dependency
+For new artwork only, check the active Codex image tool, jq and hatch-pet's scripts before spending a render. If hatch-pet is missing, install just that dependency using the active skill installer or `npx skills add openai/skills --skill hatch-pet -a codex`. Recheck discovery. If the host needs a reload, preserve the brief and report the exact next step. Use hatch-pet's normal generation and QA workers where supported and authorized.
 
-`$copet-gen` requires `$hatch-pet` (source: <https://github.com/openai/skills/tree/main/skills/.curated/hatch-pet>). The workflow installs `$hatch-pet` automatically when it is missing from the active agent's skill directory — see Workflow step 1. Do not substitute direct `$imagegen` calls, local image scripts, hand-authored sprites, or partial pet package generation.
+## Generate or resume
 
-If the local agent framework requires explicit user permission before spawning subagents, treat a user request to use `$copet-gen` as that permission for `$hatch-pet` pet-generation workers, visual QA workers, and brand-discovery workers.
+1. For a new pet, plan an unused slug across both Codex and CoPet. For example, keep `小橘` as the display name and use `xiao-ju` as the ID. Automatic Chinese transliteration uses pypinyin. Without it, pass a meaningful ASCII `--pet-id` yourself.
 
-## Package Layout
+   ```sh
+   "$PY" -B "$GEN/scripts/install-copet-pet.py" --plan-name "$NAME" --json
+   ```
 
-```text
-$HOME/.copet/
-└── pets/
-    └── <pet-id>/
-        ├── pet.json
-        └── spritesheet.webp
-```
+2. Give hatch-pet the returned `pet_id` via `--pet-id`, the original `display_name` via `--display-name`, all relevant references and the brief. Keep style, proportions, identifying marks and props stable across poses. Recheck that `source_pet_dir` is free before packaging. If another run claimed it, re-plan the ID and update the run's packaging metadata without regenerating accepted frames.
+3. Wait for atlas validation, frame inspection and visual approval of the contact sheet and motion previews. Fix only rejected rows through hatch-pet. For a completed run, use its actual summary path.
 
-If `<pet-id>` already exists under `$HOME/.copet/pets/`, append `-2`, `-3`, and continue until the destination is unique. The copied package's `pet.json.id` must exactly match the installed directory name.
+   ```sh
+   "$PY" -B "$GEN/scripts/install-copet-pet.py" --run-summary "$SUMMARY" --json
+   ```
 
-## Workflow
+   For an already completed package supplied without a summary, substitute `--source-pet-dir "$PACKAGE"`. Never bypass a failed report. Add `--dry-run` for validation only, or `--copet-config-dir "$ROOT"` for an explicitly requested destination. Keep the same root when planning. No source files are moved.
 
-1. Ensure `$hatch-pet` is available in the active agent. If it is not registered, install it:
+## Verify and deliver
 
-```bash
-npx skills add openai/skills --skill hatch-pet
-```
+The installer checks the reports and sprite match when given a summary, decodes WebP, checks grid dimensions, and publishes only `pet.json` and `spritesheet.webp` under `${COPET_CONFIG_DIR:-$HOME/.copet}/pets/<id>/`. The manifest ID matches the directory. Occupied IDs get `-2`, `-3`, etc.
 
-   After installation, reload the agent so `$hatch-pet` becomes invocable, then continue.
-
-2. Use `$hatch-pet` to complete the user's pet request.
-   - Wait for `$hatch-pet` to finish validation, visual QA, repair if needed, and packaging.
-   - The expected source package is usually `${CODEX_HOME:-$HOME/.codex}/pets/<pet-id>/` (this path is `$hatch-pet`'s output directory and is independent of which agent invoked it).
-   - If the source package path is unclear, read the hatch run's `qa/run-summary.json` and use its `package` field.
-
-3. Install the completed package into CoPet:
-
-```bash
-python skills/copet-gen/scripts/install-copet-pet.py \
-  --source-pet-dir "${CODEX_HOME:-$HOME/.codex}/pets/<pet-id>"
-```
-
-By default the installer writes to `${COPET_CONFIG_DIR:-$HOME/.copet}/pets`. If the user supplies a different CoPet config directory, pass it explicitly:
-
-```bash
-python skills/copet-gen/scripts/install-copet-pet.py \
-  --source-pet-dir /absolute/path/to/source-pet \
-  --copet-config-dir /absolute/path/to/.copet
-```
-
-4. Verify the installed package:
-
-```bash
-INSTALLED_DIR=/absolute/path/from/installer-output
-test -f "$INSTALLED_DIR/pet.json"
-test -f "$INSTALLED_DIR/spritesheet.webp"
-test "$(basename "$INSTALLED_DIR")" = "$(jq -r '.id' "$INSTALLED_DIR/pet.json")"
-```
-
-5. Report `installed_pet_id` and `installed_pet_dir`. If `collision=true`, mention the assigned suffix.
-
-## Rules
-
-- Auto-install `$hatch-pet` when missing instead of stopping — only halt if `npx skills add` itself fails.
-- Always complete `$hatch-pet` before installing into CoPet.
-- Allow `$hatch-pet` to spawn its normal subagents and lightweight workers.
-- Copy from the `$hatch-pet` package; do not move or mutate the source package.
-- Use `scripts/install-copet-pet.py` for installation instead of ad hoc copy commands.
-- Keep the installed directory name and copied `pet.json.id` identical.
+Report the display name, final ID and directory, any suffix, and a link to the contact sheet or a representative motion preview when available. For a standard install, point to **Settings → Pets → Custom** (设置 → 宠物 → 自定义). Distinguish generated, validated, installed and verified in CoPet. A dry run only predicts paths. On error, retain the run, identify the failed check and resume from the same summary.

@@ -1,51 +1,30 @@
 # CoPet Skills
 
-CoPet-specific Skill packages. Each Skill documents one global CoPet pack type and is installable on its own.
+Install either skill on its own or use both for the same character. Copy the **whole skill folder**, including its scripts. The commands resolve from each installed skill directory and work outside the CoPet checkout.
 
-Today there are two CoPet Skills:
+| Skill | What it does | Standard destination |
+|---|---|---|
+| [CoPet Gen](copet-gen/SKILL.md) | Creates a pet using Codex's [hatch-pet](https://github.com/openai/skills/tree/main/skills/.curated/hatch-pet), or resumes a completed run. Installs `pet.json` and `spritesheet.webp`. | `~/.copet/pets/<id>/` |
+| [CoPet Sound](copet-sound/SKILL.md) | Creates or repairs a global sound pack with `sound.json` and 11 distinct MP3s. | `~/.copet/sounds/<id>/` |
 
-- [`copet-sound`](./copet-sound/SKILL.md) creates global 11-clip MP3 sound packs.
-- [`copet-gen`](./copet-gen/SKILL.md) creates CoPet pet packages by delegating generation to `$hatch-pet`, allowing its subagents, and installing the result.
+## Example requests
 
-Only `copet-gen` installs pet spritesheets and `pet.json`; it does so by requiring the upstream `$hatch-pet` Skill to generate and validate the source package first.
+- `Use $copet-gen to turn this photo into a sleepy orange cat called 小橘.`
+- `用 $copet-sound 给小橘做一套轻柔的音效，尽量别打断工作。`
+- `用 $copet-gen 和 $copet-sound 把这张照片做成桌宠并配上音效，名字叫小橘。`
+- `Resume this sound run. Keep the approved clips and repair just the failed landing sound.`
 
-## Global Package Layout
+For a combined request share the character brief in context. Keep the two packages separate and never change the active selection automatically. Each skill must work without files from the other skill or from the application repository.
 
-```text
-$HOME/.copet/
-├── pets/
-│   └── <pet-id>/
-│       ├── pet.json
-│       └── spritesheet.webp
-├── sounds/
-│   └── <sound-pack-id>/
-│       ├── sound.json
-│       ├── click.mp3
-│       ├── surprised.mp3
-│       ├── purr.mp3
-│       ├── sigh.mp3
-│       ├── wheee.mp3
-│       ├── hmm.mp3
-│       ├── tap.mp3
-│       ├── peek.mp3
-│       ├── wait.mp3
-│       ├── yay.mp3
-│       └── oof.mp3
+Localized display names stay intact. Choose independent ASCII slugs. If a user directory is taken, append `-2`, `-3`, etc. The installed manifest ID matches the directory. For isolated runs use `COPET_CONFIG_DIR` or the installer's `--copet-config-dir`. The desktop app normally reads `~/.copet`.
+
+## Development checks
+
+Use Python 3 with WebP-enabled Pillow, pypinyin for automatic Chinese transliteration, and FFmpeg with libmp3lame and ffprobe. To keep those optional dependencies out of the ordinary Rust test environment, explicitly run the cross-runtime tests with the following command from the checkout.
+
+```sh
+uv run --no-project --with pillow --with pypinyin cargo test \
+  --manifest-path src-tauri/Cargo.toml --test skill_packages -- --ignored
 ```
 
-Pack ids are kebab-case slugs derived from `displayName`. If a slug collides in its target global directory, append `-2`, `-3`, and continue until the destination is unique.
-
-## The Skills
-
-| Folder | `name` | `displayName` | Owns |
-|---|---|---|---|
-| [`copet-sound/`](./copet-sound/SKILL.md) | `copet-sound` | CoPet Sound | `$HOME/.copet/sounds/<sound-pack-id>/`, `sound.json`, and the 11 required MP3 clips. |
-| [`copet-gen/`](./copet-gen/SKILL.md) | `copet-gen` | CoPet Gen | `$HOME/.copet/pets/<pet-id>/`, `pet.json`, and `spritesheet.webp` copied from a completed `$hatch-pet` package. |
-
-## Single-Responsibility Policy
-
-Each Skill folder is self-contained. No file inside a Skill folder may link to files outside its own folder. A pack author or runtime implementer only needs to read the Skill for the domain they are working on; installing either Skill in isolation must give complete documentation for that pack type.
-
-Outbound references may be sibling-Skill references such as `$hatch-pet` or public URLs, but each such reference must document a public-URL fallback so consumers can install the dependency if it is not present locally.
-
-The Skills here are documentation artifacts. They describe pack formats and runtime contracts, not executable application code.
+The tests run the skill CLIs from temporary directories with isolated Codex and CoPet roots, then load and select the results through CoPet's Rust config store. They use repository assets and do not contact generation services.

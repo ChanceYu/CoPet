@@ -1,4 +1,4 @@
 interface:
   display_name: "CoPet Sound"
-  short_description: "Create CoPet sound packs"
-  default_prompt: "Use $copet-sound to create a CoPet global sound pack."
+  short_description: "Create a matching 11-clip CoPet sound pack"
+  default_prompt: "Use $copet-sound to create, preview and install a global CoPet sound pack with 11 distinct effects in one consistent style."
