@@ -7,6 +7,7 @@
     "dev": "node scripts/dev-server.mjs",
     "build": "tsc && vite build",
     "icons:create": "node scripts/create-icons.mjs",
+    "pets:grid": "node scripts/create-pet-grid.mjs",
     "test:frontend": "playwright test -c playwright.config.ts",
     "test:rust": "cargo test --manifest-path src-tauri/Cargo.toml",
     "verify:hardening": "pnpm build && cargo test --manifest-path src-tauri/Cargo.toml && pnpm tauri build --bundles app",
