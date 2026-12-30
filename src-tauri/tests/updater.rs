@@ -3,6 +3,7 @@ use std::{
     io::{Read, Write},
     net::TcpListener,
     path::Path,
+    process::Command,
     thread,
     time::Duration,
 };
@@ -301,6 +302,8 @@ fn tauri_updater_config_and_restart_guardrails_are_wired() {
     assert!(workflow.contains("darwin-x86_64"));
     assert!(workflow.contains("windows-x86_64"));
     assert!(workflow.contains("dist-release/latest.json"));
+    assert!(workflow.contains("node scripts/prepare-tauri-signing-key.mjs --write-github-env"));
+    assert!(workflow.contains("TAURI_SIGNING_PRIVATE_KEY: ${{ env.TAURI_SIGNING_PRIVATE_KEY }}"));
 
     let updater_source = fs::read_to_string(manifest_dir.join("src/updater.rs")).unwrap();
     assert!(
@@ -320,6 +323,167 @@ fn tauri_updater_config_and_restart_guardrails_are_wired() {
         lib_source.contains("MessageKey::TrayCheckForUpdates")
             && !lib_source.contains("format_tray_update_label"),
         "tray menu item must keep a static Check for Updates label when updates are detected"
+    );
+}
+
+#[test]
+fn tauri_signing_key_script_normalizes_zsh_percent_and_validates_keypair() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir.parent().unwrap();
+    let script_path = repo_root.join("scripts/prepare-tauri-signing-key.mjs");
+    let tauri_cli_js = repo_root.join("node_modules/@tauri-apps/cli/tauri.js");
+    assert!(script_path.is_file(), "missing {}", script_path.display());
+    assert!(tauri_cli_js.is_file(), "missing {}", tauri_cli_js.display());
+
+    let temp = tempfile::tempdir().unwrap();
+    let key_path = temp.path().join("copet.key");
+    let pub_path = temp.path().join("copet.key.pub");
+    let other_key_path = temp.path().join("other.key");
+
+    let gen = Command::new("node")
+        .arg(&tauri_cli_js)
+        .args(["signer", "generate", "-w"])
+        .arg(&key_path)
+        .args(["-p", "release-secret", "--force"])
+        .output()
+        .expect("run tauri signer generate");
+    assert!(
+        gen.status.success(),
+        "tauri signer generate failed: {}",
+        String::from_utf8_lossy(&gen.stderr)
+    );
+
+    let gen_other = Command::new("node")
+        .arg(&tauri_cli_js)
+        .args(["signer", "generate", "-w"])
+        .arg(&other_key_path)
+        .args(["-p", "release-secret", "--force"])
+        .output()
+        .expect("run second tauri signer generate");
+    assert!(gen_other.status.success());
+
+    let clean_key = fs::read_to_string(&key_path).unwrap();
+    assert_eq!(
+        clean_key.len(),
+        348,
+        "tauri signer generate writes a 348-byte base64 key without trailing newline"
+    );
+    let pubkey = fs::read_to_string(&pub_path).unwrap();
+    let other_key = fs::read_to_string(&other_key_path).unwrap();
+
+    let temp_conf = temp.path().join("tauri.conf.json");
+    fs::write(
+        &temp_conf,
+        serde_json::json!({
+            "plugins": {
+                "updater": {
+                    "pubkey": pubkey.trim(),
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 1. Exact GitHub Actions failure case: trailing `%` at offset 348 from macOS zsh `cat` + CRLF.
+    let github_env = temp.path().join("github.env");
+    fs::write(&github_env, "").unwrap();
+    let polluted_key = format!("  \"{clean_key}%\"\r\n");
+    let ok = Command::new("node")
+        .arg(&script_path)
+        .arg("--write-github-env")
+        .arg("--tauri-conf")
+        .arg(&temp_conf)
+        .env("GITHUB_ACTIONS", "true")
+        .env("GITHUB_ENV", &github_env)
+        .env("TAURI_SIGNING_PRIVATE_KEY", &polluted_key)
+        .env("TAURI_SIGNING_PRIVATE_KEY_PASSWORD", "release-secret")
+        .output()
+        .unwrap();
+    assert!(
+        ok.status.success(),
+        "expected polluted key with trailing % to normalize cleanly, stderr: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&ok.stdout);
+    assert!(
+        stdout.contains(&format!("::add-mask::{clean_key}")),
+        "normalized key must be registered with GitHub Actions log masker"
+    );
+
+    let exported = fs::read_to_string(&github_env).unwrap();
+    let exported_key = exported
+        .trim()
+        .strip_prefix("TAURI_SIGNING_PRIVATE_KEY=")
+        .expect("GITHUB_ENV should contain TAURI_SIGNING_PRIVATE_KEY");
+    assert_eq!(exported_key, clean_key);
+
+    // Prove `@tauri-apps/cli` actually signs a payload using the exported key without base64 errors.
+    let payload_path = temp.path().join("CoPet-windows-x64.exe");
+    fs::write(&payload_path, b"dummy installer payload").unwrap();
+    let sign = Command::new("node")
+        .arg(&tauri_cli_js)
+        .args(["signer", "sign"])
+        .arg(&payload_path)
+        .env("TAURI_SIGNING_PRIVATE_KEY", exported_key)
+        .env("TAURI_SIGNING_PRIVATE_KEY_PASSWORD", "release-secret")
+        .output()
+        .unwrap();
+    assert!(
+        sign.status.success(),
+        "tauri signer sign failed with normalized key: {}",
+        String::from_utf8_lossy(&sign.stderr)
+    );
+    assert!(temp.path().join("CoPet-windows-x64.exe.sig").is_file());
+
+    // 2. Empty secret fails fast.
+    let missing = Command::new("node")
+        .arg(&script_path)
+        .arg("--tauri-conf")
+        .arg(&temp_conf)
+        .env("TAURI_SIGNING_PRIVATE_KEY", "   ")
+        .env("TAURI_SIGNING_PRIVATE_KEY_PASSWORD", "")
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("not configured"));
+
+    // 3. Accidentally uploading `.pub` instead of `.key` fails with an explicit message.
+    let wrong_kind = Command::new("node")
+        .arg(&script_path)
+        .arg("--tauri-conf")
+        .arg(&temp_conf)
+        .env("TAURI_SIGNING_PRIVATE_KEY", &pubkey)
+        .env("TAURI_SIGNING_PRIVATE_KEY_PASSWORD", "release-secret")
+        .output()
+        .unwrap();
+    assert!(!wrong_kind.status.success());
+    assert!(String::from_utf8_lossy(&wrong_kind.stderr).contains("public key"));
+
+    // 4. Wrong password fails fast in `prepare` before compiling Tauri bundles.
+    let bad_pw = Command::new("node")
+        .arg(&script_path)
+        .arg("--tauri-conf")
+        .arg(&temp_conf)
+        .env("TAURI_SIGNING_PRIVATE_KEY", &clean_key)
+        .env("TAURI_SIGNING_PRIVATE_KEY_PASSWORD", "wrong-password")
+        .output()
+        .unwrap();
+    assert!(!bad_pw.status.success());
+    assert!(String::from_utf8_lossy(&bad_pw.stderr).contains("TAURI_SIGNING_PRIVATE_KEY_PASSWORD"));
+
+    // 5. Keypair mismatch against `plugins.updater.pubkey` in `tauri.conf.json` fails fast.
+    let mismatch = Command::new("node")
+        .arg(&script_path)
+        .arg("--tauri-conf")
+        .arg(&temp_conf)
+        .env("TAURI_SIGNING_PRIVATE_KEY", &other_key)
+        .env("TAURI_SIGNING_PRIVATE_KEY_PASSWORD", "release-secret")
+        .output()
+        .unwrap();
+    assert!(!mismatch.status.success());
+    assert!(
+        String::from_utf8_lossy(&mismatch.stderr).contains("does not match plugins.updater.pubkey")
     );
 }
 

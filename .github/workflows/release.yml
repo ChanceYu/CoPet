@@ -48,12 +48,9 @@ jobs:
 
       - name: Verify updater signing key secret
         env:
-          SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-        run: |
-          if [ -z "$SIGNING_KEY" ]; then
-            echo "::error::TAURI_SIGNING_PRIVATE_KEY repository secret is not configured. Upload ~/.tauri/copet.key to GitHub Actions Secrets before running a release."
-            exit 1
-          fi
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: node scripts/prepare-tauri-signing-key.mjs
 
       - name: Resolve version
         id: resolve
@@ -152,11 +149,17 @@ jobs:
           grep '"version"' package.json src-tauri/tauri.conf.json
           grep '^version' src-tauri/Cargo.toml
 
+      - name: Prepare updater signing key
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: node scripts/prepare-tauri-signing-key.mjs --write-github-env
+
       - name: Build Tauri app
         id: tauri
         uses: tauri-apps/tauri-action@v0
         env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ env.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           # No `tagName` — the action only builds and emits `artifactPaths`.

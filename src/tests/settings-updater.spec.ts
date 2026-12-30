@@ -1,3 +1,9 @@
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+
 import { expect, test } from "@playwright/test";
 
 import type { UpdaterStatus } from "../lib/appTypes";
@@ -199,4 +205,118 @@ test("check failure localizes Chinese UI and falls back to latest releases page"
       path: "https://github.com/ChanceYu/CoPet/releases/latest",
     },
   });
+});
+
+test("release signing key helper strips trailing zsh percent and validates updater pubkey match", async () => {
+  const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
+  const scriptPath = join(repoRoot, "scripts/prepare-tauri-signing-key.mjs");
+  const tauriCliJs = join(repoRoot, "node_modules/@tauri-apps/cli/tauri.js");
+  const workflow = readFileSync(
+    join(repoRoot, ".github/workflows/release.yml"),
+    "utf8",
+  );
+  expect(workflow).toContain(
+    "node scripts/prepare-tauri-signing-key.mjs --write-github-env",
+  );
+  expect(workflow).toContain(
+    "TAURI_SIGNING_PRIVATE_KEY: ${{ env.TAURI_SIGNING_PRIVATE_KEY }}",
+  );
+
+  const dir = mkdtempSync(join(tmpdir(), "copet-updater-key-"));
+  try {
+    const keyPath = join(dir, "copet.key");
+    const pubPath = join(dir, "copet.key.pub");
+    const otherKeyPath = join(dir, "other.key");
+
+    execFileSync(
+      process.execPath,
+      [
+        tauriCliJs,
+        "signer",
+        "generate",
+        "-w",
+        keyPath,
+        "-p",
+        "release-secret",
+        "--force",
+      ],
+      { input: "" },
+    );
+    execFileSync(
+      process.execPath,
+      [
+        tauriCliJs,
+        "signer",
+        "generate",
+        "-w",
+        otherKeyPath,
+        "-p",
+        "release-secret",
+        "--force",
+      ],
+      { input: "" },
+    );
+
+    const cleanKey = readFileSync(keyPath, "utf8");
+    expect(cleanKey).toHaveLength(348);
+    const pubKey = readFileSync(pubPath, "utf8").trim();
+    const otherKey = readFileSync(otherKeyPath, "utf8");
+
+    const confPath = join(dir, "tauri.conf.json");
+    writeFileSync(
+      confPath,
+      JSON.stringify({ plugins: { updater: { pubkey: pubKey } } }),
+    );
+    const githubEnvPath = join(dir, "github.env");
+    writeFileSync(githubEnvPath, "");
+
+    // Reproduces `Invalid symbol 37, offset 348` (`%` appended by zsh `cat ~/.tauri/copet.key`).
+    const stdout = execFileSync(
+      process.execPath,
+      [scriptPath, "--write-github-env", "--tauri-conf", confPath],
+      {
+        env: {
+          ...process.env,
+          GITHUB_ACTIONS: "true",
+          GITHUB_ENV: githubEnvPath,
+          TAURI_SIGNING_PRIVATE_KEY: `  "${cleanKey}%\r\n"  `,
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: "release-secret",
+        },
+        encoding: "utf8",
+      },
+    );
+    expect(stdout).toContain(`::add-mask::${cleanKey}`);
+
+    const exportedKey = readFileSync(githubEnvPath, "utf8")
+      .trim()
+      .replace(/^TAURI_SIGNING_PRIVATE_KEY=/, "");
+    expect(exportedKey).toBe(cleanKey);
+
+    const payloadPath = join(dir, "CoPet-windows-x64.exe");
+    writeFileSync(payloadPath, "dummy-nsis-installer");
+    execFileSync(process.execPath, [tauriCliJs, "signer", "sign", payloadPath], {
+      env: {
+        ...process.env,
+        TAURI_SIGNING_PRIVATE_KEY: exportedKey,
+        TAURI_SIGNING_PRIVATE_KEY_PASSWORD: "release-secret",
+      },
+      input: "",
+    });
+    expect(readFileSync(`${payloadPath}.sig`, "utf8").trim().length).toBeGreaterThan(
+      0,
+    );
+
+    expect(() =>
+      execFileSync(process.execPath, [scriptPath, "--tauri-conf", confPath], {
+        env: {
+          ...process.env,
+          TAURI_SIGNING_PRIVATE_KEY: otherKey,
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: "release-secret",
+        },
+        stdio: "pipe",
+      }),
+    ).toThrow(/does not match plugins\.updater\.pubkey/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
