@@ -12,6 +12,7 @@ pub mod pet_registry;
 pub mod runtime_server;
 pub mod runtime_state;
 pub mod sound_pack;
+pub mod updater;
 pub mod window_placement;
 
 use agents::{AdapterError, AdapterOperationResult, AdapterSummary, AgentManager};
@@ -35,6 +36,7 @@ use tauri::{
 };
 #[cfg(target_os = "macos")]
 use tauri_nspanel::WebviewWindowExt;
+use updater::{UpdaterCoordinator, UpdaterStatus};
 use window_placement::{
     apply_pet_window_size_for_startup, install_pet_window_z_order_guard, keep_pet_window_on_top,
     pet_window_event_needs_z_order_reassertion, prepare_settings_window_for_interaction,
@@ -120,6 +122,7 @@ const TRAY_MENU_PETS_ID: &str = "open-pets";
 const TRAY_MENU_AGENTS_ID: &str = "open-agents";
 const TRAY_MENU_PREFERENCES_ID: &str = "open-preferences";
 const TRAY_MENU_ABOUT_ID: &str = "open-about";
+const TRAY_MENU_CHECK_UPDATES_ID: &str = "check-updates";
 const TRAY_MENU_LANGUAGE_SUBMENU_ID: &str = "language-submenu";
 const TRAY_MENU_LANG_EN_ID: &str = "lang-en-us";
 const TRAY_MENU_LANG_ZH_ID: &str = "lang-zh-cn";
@@ -158,6 +161,7 @@ struct TrayMenuHandles {
     agents: MenuItem<Wry>,
     preferences: MenuItem<Wry>,
     about: MenuItem<Wry>,
+    check_updates: MenuItem<Wry>,
     language_menu: Submenu<Wry>,
     language_en: CheckMenuItem<Wry>,
     language_zh: CheckMenuItem<Wry>,
@@ -403,6 +407,9 @@ pub fn refresh_tray_menu(app: &AppHandle, state: &AppState) {
         .set_text(t(locale, MessageKey::TrayPreferences));
     let _ = handles.about.set_text(t(locale, MessageKey::TrayAbout));
     let _ = handles
+        .check_updates
+        .set_text(t(locale, MessageKey::TrayCheckForUpdates));
+    let _ = handles
         .language_menu
         .set_text(t(locale, MessageKey::TrayLanguageMenu));
     let _ = handles
@@ -529,6 +536,36 @@ fn set_pet_interactions(
         .map_err(localize_store_error)?;
     emit_app_state_changed(&app, &state)?;
     Ok(state)
+}
+
+#[tauri::command]
+fn set_auto_check_updates(
+    app: tauri::AppHandle,
+    auto_check_updates: bool,
+) -> Result<AppState, String> {
+    let state = ConfigStore::from_home()
+        .and_then(|store| store.set_auto_check_updates(auto_check_updates))
+        .map_err(localize_store_error)?;
+    emit_app_state_changed(&app, &state)?;
+    if auto_check_updates {
+        updater::maybe_spawn_auto_update_check(app);
+    }
+    Ok(state)
+}
+
+#[tauri::command]
+fn get_updater_status(app: tauri::AppHandle) -> Result<UpdaterStatus, String> {
+    Ok(app.state::<UpdaterCoordinator>().status())
+}
+
+#[tauri::command]
+async fn check_for_update(app: tauri::AppHandle) -> Result<UpdaterStatus, String> {
+    updater::run_update_check(&app, false).await
+}
+
+#[tauri::command]
+async fn install_update(app: tauri::AppHandle) -> Result<UpdaterStatus, String> {
+    updater::run_update_install(&app).await
 }
 
 #[tauri::command]
@@ -991,6 +1028,13 @@ fn install_tray_menu(app: &mut tauri::App, locale: Locale) -> tauri::Result<()> 
         true,
         None::<&str>,
     )?;
+    let check_updates = MenuItem::with_id(
+        app,
+        TRAY_MENU_CHECK_UPDATES_ID,
+        t(locale, MessageKey::TrayCheckForUpdates),
+        true,
+        None::<&str>,
+    )?;
     let language_en = CheckMenuItem::with_id(
         app,
         TRAY_MENU_LANG_EN_ID,
@@ -1040,6 +1084,7 @@ fn install_tray_menu(app: &mut tauri::App, locale: Locale) -> tauri::Result<()> 
             &agents,
             &preferences,
             &about,
+            &check_updates,
             &separator_after_settings,
             &language_menu,
             &separator_before_quit,
@@ -1071,6 +1116,16 @@ fn install_tray_menu(app: &mut tauri::App, locale: Locale) -> tauri::Result<()> 
                 spawn_navigate_to_settings_section(app, SETTINGS_SECTION_PREFERENCES)
             }
             TRAY_MENU_ABOUT_ID => spawn_navigate_to_settings_section(app, SETTINGS_SECTION_ABOUT),
+            TRAY_MENU_CHECK_UPDATES_ID => {
+                spawn_navigate_to_settings_section(app, SETTINGS_SECTION_ABOUT);
+                let should_check = app
+                    .try_state::<UpdaterCoordinator>()
+                    .map(|coordinator| coordinator.should_trigger_check_from_tray())
+                    .unwrap_or(true);
+                if should_check {
+                    updater::spawn_manual_update_check(app.clone());
+                }
+            }
             TRAY_MENU_LANG_EN_ID => {
                 let _ = handle_set_locale(app, LocalePreference::EnUs);
             }
@@ -1106,6 +1161,7 @@ fn install_tray_menu(app: &mut tauri::App, locale: Locale) -> tauri::Result<()> 
         agents,
         preferences,
         about,
+        check_updates,
         language_menu,
         language_en,
         language_zh,
@@ -1332,7 +1388,8 @@ pub fn run() {
     init_builtin_dirs_from_exe();
     let mut builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_shell::init());
+        .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_updater::Builder::new().build());
 
     #[cfg(target_os = "macos")]
     {
@@ -1344,6 +1401,7 @@ pub fn run() {
             configure_builtin_assets(app);
             app.manage(AdapterListCache::default());
             app.manage(SettingsWindowLifecycle::default());
+            app.manage(UpdaterCoordinator::new(env!("CARGO_PKG_VERSION")));
             let store = ConfigStore::from_home()?;
             // ensure_ready already builds the complete startup snapshot. Reuse
             // it for window sizing, menus, and the initial frontend event so
@@ -1374,6 +1432,7 @@ pub fn run() {
             install_pet_window_z_order_guard(app.handle());
             schedule_pet_window_z_order_reassertions(app.handle());
             refresh_tray_menu(app.handle(), &startup_app_state);
+            updater::start_background_update_scheduler(app.handle().clone());
             // Safety net: emit the final app state so windows that loaded before
             // setup completed (frontend JS starts before setup runs) receive the
             // correct pet list with built-in pets populated.
@@ -1430,6 +1489,10 @@ pub fn run() {
             set_agent_message_display,
             set_agent_message_visible,
             set_pet_interactions,
+            set_auto_check_updates,
+            get_updater_status,
+            check_for_update,
+            install_update,
             toggle_pet_window_visibility,
             get_pet_window_visible,
             list_pets,

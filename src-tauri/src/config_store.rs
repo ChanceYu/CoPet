@@ -1,8 +1,8 @@
 use crate::{
     app_state::{
-        default_pet_window_size, normalize_pet_window_size, AgentMessageDisplay, AppState,
-        PetInteractionPrefs, PetWindowSize, DEFAULT_PET_WINDOW_SIZE, MAX_PET_WINDOW_SIZE,
-        MIN_PET_WINDOW_SIZE,
+        default_auto_check_updates, default_pet_window_size, normalize_pet_window_size,
+        AgentMessageDisplay, AppState, PetInteractionPrefs, PetWindowSize, DEFAULT_PET_WINDOW_SIZE,
+        MAX_PET_WINDOW_SIZE, MIN_PET_WINDOW_SIZE,
     },
     i18n::{default_locale, Locale, LocalePreference},
     pet_package::{
@@ -269,6 +269,7 @@ impl ConfigStore {
             pet_window_size: normalized_pet_window_size,
             agent_message_display: config.agent_message_display,
             agent_message_visible: config.agent_message_visible,
+            auto_check_updates: config.auto_check_updates,
             pet_interactions: config.pet_interactions,
         })
     }
@@ -513,6 +514,24 @@ impl ConfigStore {
         self.mutate_config_and_build_state(|config| {
             config.pet_interactions = prefs;
         })
+    }
+
+    pub fn set_auto_check_updates(&self, enabled: bool) -> Result<AppState, StoreError> {
+        self.mutate_config_and_build_state(|config| {
+            config.auto_check_updates = enabled;
+        })
+    }
+
+    pub fn auto_update_check_schedule(&self) -> Result<(bool, Option<u64>), StoreError> {
+        let config = self.load_or_create_config()?;
+        Ok((config.auto_check_updates, config.last_update_check_at_ms))
+    }
+
+    pub fn record_update_check_at_ms(&self, checked_at_ms: u64) -> Result<(), StoreError> {
+        self.ensure_dirs()?;
+        let mut config = self.load_or_create_config()?;
+        config.last_update_check_at_ms = Some(checked_at_ms);
+        self.save_config(&config)
     }
 
     pub fn import_codex_pets_from_home(&self) -> Result<PetImportResult, StoreError> {
@@ -1128,6 +1147,10 @@ struct StoredConfig {
     agent_message_display: AgentMessageDisplay,
     #[serde(default = "default_agent_message_visible")]
     agent_message_visible: bool,
+    #[serde(default = "default_auto_check_updates")]
+    auto_check_updates: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_update_check_at_ms: Option<u64>,
     // Flatten so the on-disk schema stays flat: `enableClickSounds` and
     // `cooldownStyle` sit alongside `currentPetId` rather than nested under
     // `petInteractions`. Legacy nested configs are migrated in
@@ -1147,6 +1170,8 @@ impl Default for StoredConfig {
             pet_window_size: DEFAULT_PET_WINDOW_SIZE,
             agent_message_display: AgentMessageDisplay::All,
             agent_message_visible: true,
+            auto_check_updates: true,
+            last_update_check_at_ms: None,
             pet_interactions: PetInteractionPrefs::default(),
         }
     }

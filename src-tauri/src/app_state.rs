@@ -47,6 +47,10 @@ fn default_agent_message_visible() -> bool {
     true
 }
 
+pub fn default_auto_check_updates() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PetInteractionPrefs {
@@ -84,6 +88,8 @@ pub struct AppState {
     pub agent_message_display: AgentMessageDisplay,
     #[serde(default = "default_agent_message_visible")]
     pub agent_message_visible: bool,
+    #[serde(default = "default_auto_check_updates")]
+    pub auto_check_updates: bool,
     #[serde(default)]
     pub pet_interactions: PetInteractionPrefs,
 }

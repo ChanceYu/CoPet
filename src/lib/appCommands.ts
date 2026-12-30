@@ -18,6 +18,7 @@ import type {
   PetSummary,
   PetWindowSize,
   RuntimeStatus,
+  UpdaterStatus,
 } from "./appTypes";
 
 export type CommandResult = { errorMessage: string | null };
@@ -165,6 +166,96 @@ export async function setPetInteractions(
     return { errorMessage: null };
   } catch (error) {
     return { errorMessage: toMessage(error) };
+  }
+}
+
+export async function setAutoCheckUpdates(
+  autoCheckUpdates: boolean,
+): Promise<CommandResult> {
+  try {
+    const next = await invoke<AppState>("set_auto_check_updates", {
+      autoCheckUpdates,
+    });
+    patchAppState(next);
+    return { errorMessage: null };
+  } catch (error) {
+    return { errorMessage: toMessage(error) };
+  }
+}
+
+export async function loadUpdaterStatus(): Promise<CommandResult> {
+  try {
+    const status = await invoke<UpdaterStatus>("get_updater_status");
+    appStore.patch({ updaterStatus: status, updaterLoaded: true });
+    return { errorMessage: null };
+  } catch (error) {
+    return { errorMessage: toMessage(error) };
+  }
+}
+
+export async function checkForUpdate(): Promise<CommandResult> {
+  const previous = appStore.get().updaterStatus;
+  appStore.patch({
+    updaterLoaded: true,
+    updaterStatus: {
+      ...previous,
+      phase: "checking",
+      progress: null,
+      errorMessage: null,
+    },
+  });
+  try {
+    const status = await invoke<UpdaterStatus>("check_for_update");
+    appStore.patch({ updaterStatus: status, updaterLoaded: true });
+    return { errorMessage: null };
+  } catch (error) {
+    const message = toMessage(error);
+    const current = appStore.get().updaterStatus;
+    if (current.phase !== "error" || !current.errorMessage) {
+      appStore.patch({
+        updaterLoaded: true,
+        updaterStatus: {
+          ...current,
+          phase: "error",
+          progress: null,
+          errorMessage: message,
+        },
+      });
+    }
+    return { errorMessage: message };
+  }
+}
+
+export async function installUpdate(): Promise<CommandResult> {
+  const previous = appStore.get().updaterStatus;
+  appStore.patch({
+    updaterLoaded: true,
+    updaterStatus: {
+      ...previous,
+      phase: "downloading",
+      progress: previous.progress ?? { downloadedBytes: 0, totalBytes: null },
+      errorMessage: null,
+    },
+  });
+  try {
+    const status = await invoke<UpdaterStatus>("install_update");
+    appStore.patch({ updaterStatus: status, updaterLoaded: true });
+    return { errorMessage: null };
+  } catch (error) {
+    const message = toMessage(error);
+    const current = appStore.get().updaterStatus;
+    if (current.phase !== "error" || !current.errorMessage) {
+      appStore.patch({
+        updaterLoaded: true,
+        updaterStatus: {
+          ...current,
+          phase: "error",
+          progress: null,
+          errorMessage: message,
+        },
+      });
+    }
+    return { errorMessage: message };
   }
 }
 

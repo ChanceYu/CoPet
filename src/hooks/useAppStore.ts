@@ -19,6 +19,7 @@ import type {
   PetWindowSize,
   RuntimeStatus,
   RuntimeUpdate,
+  UpdaterStatus,
 } from "../lib/appTypes";
 import { defaultPetInteractionPrefs } from "../lib/appTypes";
 import { defaultPetWindowSize } from "../lib/petWindowUi";
@@ -27,6 +28,7 @@ import { copetDevLog } from "../lib/devLogger";
 const APP_STATE_CHANGED_EVENT = "copet-app-state-changed";
 const ADAPTERS_CHANGED_EVENT = "copet-adapters-changed";
 const PET_WINDOW_VISIBILITY_CHANGED_EVENT = "copet-pet-window-visibility-changed";
+const UPDATER_STATUS_CHANGED_EVENT = "copet-updater-status-changed";
 const ADAPTER_WARMUP_FALLBACK_MS = 320;
 
 let adaptersLoadPromise: Promise<void> | null = null;
@@ -45,7 +47,7 @@ type IdleWindow = Window & {
   cancelIdleCallback?: (handle: number) => void;
 };
 
-function scheduleAfterFirstPaint(callback: () => void): () => void {
+export function scheduleAfterFirstPaint(callback: () => void): () => void {
   let cancelled = false;
   let firstFrameId: number | null = null;
   let secondFrameId: number | null = null;
@@ -198,6 +200,12 @@ export function useBootstrapAppStore(): void {
     subscribe<AdapterSummary[]>(ADAPTERS_CHANGED_EVENT, (payload) => {
       if (Array.isArray(payload)) {
         appStore.patch({ adapters: payload, adaptersLoaded: true });
+      }
+    });
+
+    subscribe<UpdaterStatus>(UPDATER_STATUS_CHANGED_EVENT, (payload) => {
+      if (payload && typeof payload.phase === "string") {
+        appStore.patch({ updaterStatus: payload, updaterLoaded: true });
       }
     });
 

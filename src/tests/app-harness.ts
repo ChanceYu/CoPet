@@ -1,5 +1,5 @@
 import type { Browser, BrowserContext, Page } from "@playwright/test";
-import type { PetImportPreview } from "../lib/appTypes";
+import type { PetImportPreview, UpdaterStatus } from "../lib/appTypes";
 
 export type PetSummary = {
   id: string;
@@ -62,6 +62,7 @@ export type AppState = {
   petWindowSize?: number;
   agentMessageDisplay?: "all" | "latest";
   agentMessageVisible?: boolean;
+  autoCheckUpdates?: boolean;
   petInteractions?: PetInteractionPrefs;
 };
 
@@ -114,6 +115,7 @@ export type AppHarnessOptions = {
   runtimeStatus?: RuntimeStatus;
   scaleFactor?: number;
   state?: AppState;
+  updaterStatus?: UpdaterStatus;
   userAgent?: string;
   windowPositions?: Partial<Record<"pet" | "settings", { x: number; y: number }>>;
   windowSizes?: Partial<Record<"pet" | "settings", { height: number; width: number }>>;
@@ -333,6 +335,9 @@ export async function createAppHarness(browser: Browser, options: AppHarnessOpti
   if (state.agentMessageVisible === undefined) {
     state = { ...state, agentMessageVisible: true };
   }
+  if (state.autoCheckUpdates === undefined) {
+    state = { ...state, autoCheckUpdates: true };
+  }
   if (state.petInteractions === undefined) {
     state = {
       ...state,
@@ -346,6 +351,14 @@ export async function createAppHarness(browser: Browser, options: AppHarnessOpti
   let adapters = options.adapters ?? [];
   let codexPets = options.codexPets ?? [];
   let petVisible = options.petVisible ?? true;
+  let updaterStatus: UpdaterStatus = options.updaterStatus ?? {
+    phase: "idle",
+    currentVersion: "0.1.15",
+    availableUpdate: null,
+    progress: null,
+    errorMessage: null,
+    releaseUrl: "https://github.com/ChanceYu/CoPet/releases/latest",
+  };
   const scaleFactor = options.scaleFactor ?? 1;
   const monitor =
     options.monitor ??
@@ -466,6 +479,12 @@ export async function createAppHarness(browser: Browser, options: AppHarnessOpti
         }
         if (command === "get_pet_window_visible") {
           return petVisible;
+        }
+        if (command === "get_updater_status") {
+          return updaterStatus;
+        }
+        if (command === "check_for_update" || command === "install_update") {
+          return updaterStatus;
         }
         if (command === "run_pet_startup_window_animation") {
           return true;
@@ -645,6 +664,14 @@ export async function createAppHarness(browser: Browser, options: AppHarnessOpti
         }
         if (command === "set_agent_message_visible") {
           state = { ...state, agentMessageVisible: Boolean(args.visible) };
+          await emitAppState();
+          return state;
+        }
+        if (command === "set_auto_check_updates") {
+          state = {
+            ...state,
+            autoCheckUpdates: Boolean(args.autoCheckUpdates),
+          };
           await emitAppState();
           return state;
         }
@@ -884,6 +911,13 @@ export async function createAppHarness(browser: Browser, options: AppHarnessOpti
       await targetPage.evaluate(
         ({ event, payload: data }) => window.__copetTestEmit(event, data),
         { event: appStateChangedEvent, payload },
+      );
+    },
+    emitUpdaterStatus: async (targetPage: Page, payload: UpdaterStatus) => {
+      updaterStatus = payload;
+      await targetPage.evaluate(
+        ({ event, payload: data }) => window.__copetTestEmit(event, data),
+        { event: "copet-updater-status-changed", payload },
       );
     },
     emitRuntimeUpdate,

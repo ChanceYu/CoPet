@@ -8,6 +8,7 @@ export interface SettingsNavItem {
   id: SettingsSectionId;
   icon: LucideIcon;
   labelKey: SettingsNavLabelKey;
+  hasBadge?: boolean;
 }
 
 export type SettingsNavLabelKey =

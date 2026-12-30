@@ -57,6 +57,7 @@ pub enum MessageKey {
     TrayLanguageEnglish,
     TrayLanguageChinese,
     TrayAbout,
+    TrayCheckForUpdates,
     AppMenuAbout,
     AppMenuServices,
     AppMenuHide,
@@ -148,9 +149,11 @@ pub fn t(locale: Locale, key: MessageKey) -> &'static str {
         (Locale::ZhCn, MessageKey::TrayLanguageMenu) => "语言",
         (Locale::ZhCn, MessageKey::TrayLanguageEnglish) => "English",
         (Locale::ZhCn, MessageKey::TrayLanguageChinese) => "中文",
-        // New: About
+        // New: About & Updates
         (Locale::EnUs, MessageKey::TrayAbout) => "About…",
         (Locale::ZhCn, MessageKey::TrayAbout) => "关于…",
+        (Locale::EnUs, MessageKey::TrayCheckForUpdates) => "Check for Updates…",
+        (Locale::ZhCn, MessageKey::TrayCheckForUpdates) => "检查更新…",
         // macOS application menu (top-left). These override the default
         // "<binary_name>" placeholders so labels always read "CoPet".
         (Locale::EnUs, MessageKey::AppMenuAbout) => "About CoPet",

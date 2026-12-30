@@ -1,9 +1,11 @@
+import { COPET_RELEASES_URL } from "./appLinks";
 import type {
   AdapterSummary,
   AgentMessage,
   AppState,
   PetStateId,
   PetSummary,
+  UpdaterStatus,
 } from "./appTypes";
 
 export type DismissedMessageRecord = {
@@ -23,12 +25,29 @@ export type AppStoreSnapshot = {
   adapters: AdapterSummary[];
   adaptersLoaded: boolean;
   codexPets: PetSummary[];
+  updaterStatus: UpdaterStatus;
+  updaterLoaded: boolean;
 
   dismissedMessagesByAgent: Record<string, DismissedMessageRecord>;
   adapterBusyId: string | null;
   petBusyId: string | null;
   isSelecting: boolean;
 };
+
+function createInitialUpdaterStatus(): UpdaterStatus {
+  const currentVersion =
+    typeof __APP_VERSION__ === "string" && __APP_VERSION__.length > 0
+      ? __APP_VERSION__
+      : "0.0.0";
+  return {
+    phase: "idle",
+    currentVersion,
+    availableUpdate: null,
+    progress: null,
+    errorMessage: null,
+    releaseUrl: COPET_RELEASES_URL,
+  };
+}
 
 const INITIAL_SNAPSHOT: AppStoreSnapshot = {
   loadStatus: "loading",
@@ -41,6 +60,8 @@ const INITIAL_SNAPSHOT: AppStoreSnapshot = {
   adapters: [],
   adaptersLoaded: false,
   codexPets: [],
+  updaterStatus: createInitialUpdaterStatus(),
+  updaterLoaded: false,
   dismissedMessagesByAgent: {},
   adapterBusyId: null,
   petBusyId: null,

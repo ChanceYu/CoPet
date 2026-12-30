@@ -47,6 +47,8 @@ interface SettingsPreferencesSectionProps {
   resetPetWindowPosition: () => Promise<{ errorMessage?: string }>;
   agentMessageVisible: boolean;
   setAgentMessageVisible: (visible: boolean) => void;
+  autoCheckUpdates: boolean;
+  setAutoCheckUpdates: (enabled: boolean) => void;
   petInteractions: PetInteractionPrefs;
   setPetInteractions: (prefs: PetInteractionPrefs) => void;
   soundPacks: SoundPackSummary[];
@@ -67,6 +69,8 @@ export function SettingsPreferencesSection({
   resetPetWindowPosition,
   agentMessageVisible,
   setAgentMessageVisible,
+  autoCheckUpdates,
+  setAutoCheckUpdates,
   petInteractions,
   setPetInteractions,
   soundPacks,
@@ -380,6 +384,43 @@ export function SettingsPreferencesSection({
                 ]}
                 value={agentMessageDisplay}
               />
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section className="settings-preferences-group">
+        <header className="settings-preferences-group-header">
+          {t("updatesHeading")}
+        </header>
+        <div className="settings-preferences-rows">
+          <div className="settings-preferences-row">
+            <div className="settings-preferences-row-text">
+              <span className="settings-preferences-row-title">
+                {t("autoCheckUpdates")}
+              </span>
+              <p className="settings-preferences-row-description">
+                {t("autoCheckUpdatesDescription")}
+              </p>
+            </div>
+            <div className="settings-preferences-row-control">
+              <div
+                className="settings-switch-row"
+                onClick={() => setAutoCheckUpdates(!autoCheckUpdates)}
+              >
+                <Switch
+                  aria-label={t("autoCheckUpdates")}
+                  checked={autoCheckUpdates}
+                  onCheckedChange={setAutoCheckUpdates}
+                />
+                <span
+                  aria-hidden="true"
+                  className="settings-switch-state"
+                  data-active={autoCheckUpdates ? "true" : "false"}
+                >
+                  {t(autoCheckUpdates ? "switchStateOn" : "switchStateOff")}
+                </span>
+              </div>
             </div>
           </div>
         </div>

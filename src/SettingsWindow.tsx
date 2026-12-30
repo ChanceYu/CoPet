@@ -28,6 +28,10 @@ import {
   useLoadState,
   usePetVisible,
 } from "./hooks/useAppStore";
+import {
+  useAppUpdater,
+  useDeferredUpdaterWarmup,
+} from "./hooks/useAppUpdater";
 import * as commands from "./lib/appCommands";
 import { createTranslator } from "./lib/i18n";
 import type {
@@ -111,6 +115,10 @@ const setPetInteractions = async (
   prefs: Parameters<typeof commands.setPetInteractions>[0],
 ) => {
   const r = await commands.setPetInteractions(prefs);
+  reportErr(r.errorMessage);
+};
+const setAutoCheckUpdates = async (enabled: boolean) => {
+  const r = await commands.setAutoCheckUpdates(enabled);
   reportErr(r.errorMessage);
 };
 const selectSoundPack = async (soundPackId: string) => {
@@ -224,6 +232,16 @@ export function SettingsWindow() {
   }, []);
 
   useDeferredAdaptersWarmup(isReady);
+  useDeferredUpdaterWarmup(isReady);
+  const { hasAvailableUpdate } = useAppUpdater(false);
+
+  const navItems = useMemo(
+    () =>
+      NAV_ITEMS.map((item) =>
+        item.id === "about" ? { ...item, hasBadge: hasAvailableUpdate } : item,
+      ),
+    [hasAvailableUpdate],
+  );
 
   const t = useMemo(
     () => createTranslator(appState?.locale ?? navigator.language),
@@ -308,6 +326,7 @@ export function SettingsWindow() {
             currentSoundPackId={appState.currentSoundPackId ?? ""}
             locale={appState.locale === "zh-CN" ? "zh-CN" : "en-US"}
             agentMessageVisible={appState.agentMessageVisible}
+            autoCheckUpdates={appState.autoCheckUpdates ?? true}
             petInteractions={
               appState.petInteractions ?? defaultPetInteractionPrefs
             }
@@ -316,6 +335,7 @@ export function SettingsWindow() {
             resetPetWindowPosition={resetPetWindowPosition}
             setAgentMessageDisplay={setAgentMessageDisplay}
             setAgentMessageVisible={setAgentMessageVisible}
+            setAutoCheckUpdates={setAutoCheckUpdates}
             setLocalePreference={setLocalePreference}
             setPetInteractions={setPetInteractions}
             setPetVisible={setPetVisible}
@@ -352,7 +372,7 @@ export function SettingsWindow() {
           </div>
           <SettingsNav
             active={activeSection}
-            items={NAV_ITEMS}
+            items={navItems}
             onChange={setActiveSection}
             panelId={SETTINGS_PANEL_ID}
             t={t}

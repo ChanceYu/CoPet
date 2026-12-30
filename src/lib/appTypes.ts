@@ -93,6 +93,7 @@ export type AppState = {
   petWindowSize: PetWindowSize;
   agentMessageDisplay: AgentMessageDisplay;
   agentMessageVisible: boolean;
+  autoCheckUpdates?: boolean;
   petInteractions: PetInteractionPrefs;
 };
 
@@ -170,4 +171,35 @@ export type AdapterSummary = {
 
 export type AdapterOperationResult = {
   adapter: AdapterSummary;
+};
+
+export type UpdaterPhase =
+  | "idle"
+  | "checking"
+  | "upToDate"
+  | "available"
+  | "downloading"
+  | "installing"
+  | "readyToRestart"
+  | "error";
+
+export type AvailableUpdateInfo = {
+  version: string;
+  currentVersion: string;
+  notes?: string | null;
+  pubDate?: string | null;
+};
+
+export type UpdateDownloadProgress = {
+  downloadedBytes: number;
+  totalBytes?: number | null;
+};
+
+export type UpdaterStatus = {
+  phase: UpdaterPhase;
+  currentVersion: string;
+  availableUpdate: AvailableUpdateInfo | null;
+  progress: UpdateDownloadProgress | null;
+  errorMessage: string | null;
+  releaseUrl: string;
 };

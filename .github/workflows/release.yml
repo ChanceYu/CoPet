@@ -46,6 +46,15 @@ jobs:
         with:
           node-version: 24
 
+      - name: Verify updater signing key secret
+        env:
+          SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if [ -z "$SIGNING_KEY" ]; then
+            echo "::error::TAURI_SIGNING_PRIVATE_KEY repository secret is not configured. Upload ~/.tauri/copet.key to GitHub Actions Secrets before running a release."
+            exit 1
+          fi
+
       - name: Resolve version
         id: resolve
         env:
@@ -76,15 +85,19 @@ jobs:
           - os: macos-26
             target: universal-apple-darwin
             rust-targets: aarch64-apple-darwin,x86_64-apple-darwin
-            bundles: dmg
+            bundles: dmg,app
             artifact-ext: dmg
             asset: CoPet-macos-universal.dmg
+            updater-ext: app.tar.gz
+            updater-asset: CoPet-macos-universal.app.tar.gz
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             rust-targets: x86_64-pc-windows-msvc
             bundles: nsis
             artifact-ext: exe
             asset: CoPet-windows-x64.exe
+            updater-ext: exe
+            updater-asset: CoPet-windows-x64.exe
     runs-on: ${{ matrix.os }}
     env:
       RESOLVED: ${{ needs.prepare.outputs.version }}
@@ -142,21 +155,29 @@ jobs:
       - name: Build Tauri app
         id: tauri
         uses: tauri-apps/tauri-action@v0
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           # No `tagName` — the action only builds and emits `artifactPaths`.
           # The bump commit, tag, and GitHub release happen in `publish`
           # after every matrix leg succeeds.
-          args: --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+          args: --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} --config src-tauri/tauri.updater.conf.json
 
-      - name: Stage artifact under fixed name
+      - name: Stage release and updater artifacts under fixed names
         shell: bash
         env:
           ARTIFACT_PATHS: ${{ steps.tauri.outputs.artifactPaths }}
           ARTIFACT_EXT: ${{ matrix.artifact-ext }}
           ASSET: ${{ matrix.asset }}
+          UPDATER_EXT: ${{ matrix.updater-ext }}
+          UPDATER_ASSET: ${{ matrix.updater-asset }}
+          TARGET_TRIPLE: ${{ matrix.target }}
         run: |
           set -euo pipefail
           mkdir -p dist-release
+          BUNDLE_DIR="src-tauri/target/$TARGET_TRIPLE/release/bundle"
+
           SRC=$(printf '%s' "$ARTIFACT_PATHS" | jq -r --arg ext ".$ARTIFACT_EXT" '.[] | select(endswith($ext))' | head -n 1)
           if [ -z "$SRC" ]; then
             echo "::error::No .$ARTIFACT_EXT bundle in artifactPaths: $ARTIFACT_PATHS"
@@ -165,10 +186,31 @@ jobs:
           echo "Staging $SRC -> dist-release/$ASSET"
           cp "$SRC" "dist-release/$ASSET"
 
+          UPDATER_SRC=$(printf '%s' "$ARTIFACT_PATHS" | jq -r --arg ext ".$UPDATER_EXT" '.[] | select(endswith($ext))' | head -n 1)
+          if [ -z "$UPDATER_SRC" ]; then
+            UPDATER_SRC=$(find "$BUNDLE_DIR" -type f -name "*.$UPDATER_EXT" | head -n 1)
+          fi
+          if [ -z "$UPDATER_SRC" ] || [ ! -f "$UPDATER_SRC" ]; then
+            echo "::error::No .$UPDATER_EXT updater bundle found in $BUNDLE_DIR or artifactPaths: $ARTIFACT_PATHS"
+            exit 1
+          fi
+          if [ "$UPDATER_ASSET" != "$ASSET" ]; then
+            echo "Staging $UPDATER_SRC -> dist-release/$UPDATER_ASSET"
+            cp "$UPDATER_SRC" "dist-release/$UPDATER_ASSET"
+          fi
+
+          SIG_SRC="${UPDATER_SRC}.sig"
+          if [ ! -f "$SIG_SRC" ]; then
+            echo "::error::Missing updater signature file: $SIG_SRC"
+            exit 1
+          fi
+          echo "Staging $SIG_SRC -> dist-release/${UPDATER_ASSET}.sig"
+          cp "$SIG_SRC" "dist-release/${UPDATER_ASSET}.sig"
+
       - uses: actions/upload-artifact@v6
         with:
-          name: ${{ matrix.asset }}
-          path: dist-release/${{ matrix.asset }}
+          name: release-${{ matrix.target }}
+          path: dist-release/*
           if-no-files-found: error
 
   publish:
@@ -231,13 +273,68 @@ jobs:
       - name: List downloaded artifacts
         run: ls -la dist-release
 
+      - name: Generate updater latest.json manifest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          NOTES=$(gh api -X POST "repos/$REPO/releases/generate-notes" -f tag_name="v$RESOLVED" --jq .body 2>/dev/null || true)
+          if [ -z "$NOTES" ]; then
+            NOTES="CoPet v$RESOLVED"
+          fi
+          export NOTES
+          node - <<'EOF'
+          const fs = require("fs");
+          const version = process.env.RESOLVED;
+          const repo = process.env.REPO;
+          const notes = process.env.NOTES;
+          const baseUrl = `https://github.com/${repo}/releases/download/v${version}`;
+          const macSig = fs
+            .readFileSync("dist-release/CoPet-macos-universal.app.tar.gz.sig", "utf8")
+            .trim();
+          const winSig = fs
+            .readFileSync("dist-release/CoPet-windows-x64.exe.sig", "utf8")
+            .trim();
+
+          const manifest = {
+            version,
+            notes,
+            pub_date: new Date().toISOString(),
+            platforms: {
+              "darwin-aarch64": {
+                signature: macSig,
+                url: `${baseUrl}/CoPet-macos-universal.app.tar.gz`,
+              },
+              "darwin-x86_64": {
+                signature: macSig,
+                url: `${baseUrl}/CoPet-macos-universal.app.tar.gz`,
+              },
+              "windows-x86_64": {
+                signature: winSig,
+                url: `${baseUrl}/CoPet-windows-x64.exe`,
+              },
+            },
+          };
+
+          fs.writeFileSync(
+            "dist-release/latest.json",
+            JSON.stringify(manifest, null, 2) + "\n",
+          );
+          EOF
+          cat dist-release/latest.json
+
       - uses: softprops/action-gh-release@v3
         with:
           tag_name: v${{ needs.prepare.outputs.version }}
           name: v${{ needs.prepare.outputs.version }}
           files: |
             dist-release/CoPet-macos-universal.dmg
+            dist-release/CoPet-macos-universal.app.tar.gz
+            dist-release/CoPet-macos-universal.app.tar.gz.sig
             dist-release/CoPet-windows-x64.exe
+            dist-release/CoPet-windows-x64.exe.sig
+            dist-release/latest.json
           draft: false
           prerelease: false
           make_latest: 'true'

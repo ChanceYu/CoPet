@@ -72,6 +72,7 @@ export function SettingsNav({
             aria-selected={isActive}
             className="settings-nav-item"
             data-active={isActive}
+            data-has-badge={item.hasBadge ? "true" : undefined}
             data-section-id={item.id}
             key={item.id}
             onClick={() => onChange(item.id)}
@@ -83,6 +84,13 @@ export function SettingsNav({
           >
             <Icon aria-hidden="true" />
             <span className="settings-nav-label">{label}</span>
+            {item.hasBadge ? (
+              <span
+                aria-hidden="true"
+                className="settings-nav-badge"
+                data-testid={`nav-badge-${item.id}`}
+              />
+            ) : null}
           </button>
         );
       })}

@@ -93,6 +93,14 @@ fn localizes_tray_menu_labels() {
     assert_eq!(t(Locale::ZhCn, MessageKey::TrayLanguageChinese), "中文");
     assert_eq!(t(Locale::EnUs, MessageKey::TrayAbout), "About…");
     assert_eq!(t(Locale::ZhCn, MessageKey::TrayAbout), "关于…");
+    assert_eq!(
+        t(Locale::EnUs, MessageKey::TrayCheckForUpdates),
+        "Check for Updates…"
+    );
+    assert_eq!(
+        t(Locale::ZhCn, MessageKey::TrayCheckForUpdates),
+        "检查更新…"
+    );
 }
 
 #[test]
