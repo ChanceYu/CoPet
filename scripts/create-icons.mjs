@@ -10,6 +10,7 @@ const outputDir = join(repoRoot, "src-tauri", "icons");
 const workDir = mkdtempSync(join(tmpdir(), "copet-icons-"));
 const roundedIcon = join(workDir, "app-icon-rounded.png");
 const trayIcon = join(outputDir, "tray.png");
+const trayColorIcon = join(outputDir, "tray-color.png");
 const mobileIconDirs = [join(outputDir, "android"), join(outputDir, "ios")];
 
 function run(command, args) {
@@ -116,7 +117,28 @@ try {
     `PNG32:${trayIcon}`,
   ]);
 
-  console.log("Generated app icons and macOS tray template from src/assets/logo.png");
+  // Windows and Linux do not auto-tint macOS monochrome template masks, so
+  // generate a full-color transparent-background tray icon alongside tray.png.
+  run("magick", [
+    sourceIcon,
+    "-alpha",
+    "set",
+    "-trim",
+    "+repage",
+    "-filter",
+    "Lanczos",
+    "-resize",
+    "60x60",
+    "-background",
+    "none",
+    "-gravity",
+    "center",
+    "-extent",
+    "64x64",
+    `PNG32:${trayColorIcon}`,
+  ]);
+
+  console.log("Generated app icons, macOS tray template, and color tray icon from src/assets/logo.png");
 } finally {
   rmSync(workDir, { recursive: true, force: true });
 }

@@ -965,6 +965,14 @@ async fn open_settings_window(app: tauri::AppHandle) -> Result<(), String> {
     show_settings_window(&app)
 }
 
+pub fn tray_icon_asset_for_os(target_os: &str) -> (&'static [u8], bool) {
+    if target_os == "macos" {
+        (include_bytes!("../icons/tray.png"), true)
+    } else {
+        (include_bytes!("../icons/tray-color.png"), false)
+    }
+}
+
 fn install_tray_menu(app: &mut tauri::App, locale: Locale) -> tauri::Result<()> {
     let brand_text = format!(
         "{} · v{}",
@@ -1092,11 +1100,12 @@ fn install_tray_menu(app: &mut tauri::App, locale: Locale) -> tauri::Result<()> 
         ],
     )?;
 
-    let tray_icon = tauri::image::Image::from_bytes(include_bytes!("../icons/tray.png"))?;
+    let (tray_icon_bytes, tray_icon_as_template) = tray_icon_asset_for_os(std::env::consts::OS);
+    let tray_icon = tauri::image::Image::from_bytes(tray_icon_bytes)?;
     let tray = TrayIconBuilder::with_id("copet")
         .tooltip("CoPet")
         .icon(tray_icon)
-        .icon_as_template(true)
+        .icon_as_template(tray_icon_as_template)
         .menu(&menu)
         .show_menu_on_left_click(true)
         .on_menu_event(|app, event| match event.id().as_ref() {
