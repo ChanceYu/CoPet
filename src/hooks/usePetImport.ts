@@ -1,5 +1,5 @@
 import { open } from "@tauri-apps/plugin-dialog";
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
   commitPetImportPreviews,
@@ -604,6 +604,19 @@ export function usePetImport(options: UsePetImportOptions = {}) {
 
     return true;
   }, [discardSessionBestEffort, setPreviewStateSafely, setSessionState]);
+
+  useEffect(() => {
+    return () => {
+      if (commitOperationIdsRef.current.size > 0) {
+        return;
+      }
+      generationRef.current += 1;
+      const activeSession = sessionRef.current;
+      if (activeSession) {
+        void discardSessionBestEffort(activeSession);
+      }
+    };
+  }, [discardSessionBestEffort]);
 
   return useMemo(
     () => ({

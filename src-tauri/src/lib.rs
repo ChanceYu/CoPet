@@ -26,6 +26,7 @@ use pet_package::PetSummary;
 use runtime_server::{RuntimeManager, RuntimeSnapshot, RuntimeUpdate};
 use sound_pack::SoundPackSummary;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::Duration;
 use tauri::{
     menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
@@ -41,7 +42,9 @@ use window_placement::{
 };
 
 const APP_STATE_CHANGED_EVENT: &str = "copet-app-state-changed";
+const ADAPTERS_CHANGED_EVENT: &str = "copet-adapters-changed";
 const PET_WINDOW_VISIBILITY_CHANGED_EVENT: &str = "copet-pet-window-visibility-changed";
+const SETTINGS_WINDOW_HIDDEN_EVENT: &str = "copet-settings-window-hidden";
 
 fn resolve_builtin_pets_dir(app: &tauri::App) -> Option<PathBuf> {
     let resource_dir = app.path().resource_dir().ok();
@@ -85,6 +88,13 @@ fn configure_builtin_assets(app: &tauri::App) {
     if let Some(dir) = builtin_sounds_dir() {
         let _ = app.asset_protocol_scope().allow_directory(&dir, true);
     }
+    if let Ok(store) = ConfigStore::from_home() {
+        let previews_dir = store.pet_previews_dir();
+        let _ = std::fs::create_dir_all(&previews_dir);
+        let _ = app
+            .asset_protocol_scope()
+            .allow_directory(&previews_dir, true);
+    }
 }
 
 /// Resolve built-in asset directories from the executable's location before
@@ -127,6 +137,17 @@ const SETTINGS_INITIAL_SECTION_GLOBAL: &str = "__COPET_INITIAL_SETTINGS_SECTION_
 // window on a hot React tree; if it doesn't, a brief flicker is the worst
 // case, never a wrong-tab paint after a longer wait.
 const SETTINGS_NAVIGATE_PAINT_DELAY: Duration = Duration::from_millis(20);
+const SETTINGS_IDLE_DESTROY_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+#[derive(Default)]
+struct AdapterListCache {
+    adapters: Mutex<Option<Vec<AdapterSummary>>>,
+}
+
+#[derive(Default)]
+struct SettingsWindowLifecycle {
+    hide_generation: Mutex<u64>,
+}
 
 struct TrayMenuHandles {
     brand: MenuItem<Wry>,
@@ -218,19 +239,30 @@ async fn get_app_state() -> Result<AppState, String> {
 }
 
 #[tauri::command]
-fn select_pet(app: tauri::AppHandle, pet_id: String) -> Result<AppState, String> {
-    let state = ConfigStore::from_home()
-        .and_then(|store| store.select_pet(&pet_id))
-        .map_err(localize_store_error)?;
+async fn select_pet(app: tauri::AppHandle, pet_id: String) -> Result<AppState, String> {
+    let state = tauri::async_runtime::spawn_blocking(move || {
+        ConfigStore::from_home()
+            .and_then(|store| store.select_pet(&pet_id))
+            .map_err(localize_store_error)
+    })
+    .await
+    .map_err(|error| error.to_string())??;
     emit_app_state_changed(&app, &state)?;
     Ok(state)
 }
 
 #[tauri::command]
-fn select_sound_pack(app: tauri::AppHandle, sound_pack_id: String) -> Result<AppState, String> {
-    let state = ConfigStore::from_home()
-        .and_then(|store| store.select_sound_pack(&sound_pack_id))
-        .map_err(localize_store_error)?;
+async fn select_sound_pack(
+    app: tauri::AppHandle,
+    sound_pack_id: String,
+) -> Result<AppState, String> {
+    let state = tauri::async_runtime::spawn_blocking(move || {
+        ConfigStore::from_home()
+            .and_then(|store| store.select_sound_pack(&sound_pack_id))
+            .map_err(localize_store_error)
+    })
+    .await
+    .map_err(|error| error.to_string())??;
     emit_app_state_changed(&app, &state)?;
     Ok(state)
 }
@@ -500,40 +532,60 @@ fn set_pet_interactions(
 }
 
 #[tauri::command]
-fn list_pets() -> Result<Vec<PetSummary>, String> {
-    ConfigStore::from_home()
-        .and_then(|store| store.list_pets())
-        .map_err(localize_store_error)
+async fn list_pets() -> Result<Vec<PetSummary>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        ConfigStore::from_home()
+            .and_then(|store| store.list_pets())
+            .map_err(localize_store_error)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-fn list_sound_packs() -> Result<Vec<SoundPackSummary>, String> {
-    ConfigStore::from_home()
-        .and_then(|store| store.list_sound_packs())
-        .map_err(localize_store_error)
+async fn list_sound_packs() -> Result<Vec<SoundPackSummary>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        ConfigStore::from_home()
+            .and_then(|store| store.list_sound_packs())
+            .map_err(localize_store_error)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-fn list_codex_pets() -> Result<Vec<PetSummary>, String> {
-    ConfigStore::from_home()
-        .and_then(|store| store.list_codex_pets_from_home())
-        .map_err(localize_store_error)
+async fn list_codex_pets() -> Result<Vec<PetSummary>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        ConfigStore::from_home()
+            .and_then(|store| store.list_codex_pets_from_home())
+            .map_err(localize_store_error)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-fn install_codex_pet(app: tauri::AppHandle, pet_id: String) -> Result<AppState, String> {
-    let state = ConfigStore::from_home()
-        .and_then(|store| store.install_codex_pet_from_home(&pet_id))
-        .map_err(localize_store_error)?;
+async fn install_codex_pet(app: tauri::AppHandle, pet_id: String) -> Result<AppState, String> {
+    let state = tauri::async_runtime::spawn_blocking(move || {
+        ConfigStore::from_home()
+            .and_then(|store| store.install_codex_pet_from_home(&pet_id))
+            .map_err(localize_store_error)
+    })
+    .await
+    .map_err(|error| error.to_string())??;
     emit_app_state_changed(&app, &state)?;
     Ok(state)
 }
 
 #[tauri::command]
-fn import_codex_pets() -> Result<PetImportResult, String> {
-    ConfigStore::from_home()
-        .and_then(|store| store.import_codex_pets_from_home())
-        .map_err(localize_store_error)
+async fn import_codex_pets() -> Result<PetImportResult, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        ConfigStore::from_home()
+            .and_then(|store| store.import_codex_pets_from_home())
+            .map_err(localize_store_error)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 pub fn create_pet_import_session() -> Result<PetImportSession, String> {
@@ -546,63 +598,81 @@ mod pet_import_commands {
     use super::*;
 
     #[tauri::command]
-    pub(super) fn create_pet_import_session() -> Result<PetImportSession, String> {
-        super::create_pet_import_session()
+    pub(super) async fn create_pet_import_session() -> Result<PetImportSession, String> {
+        tauri::async_runtime::spawn_blocking(super::create_pet_import_session)
+            .await
+            .map_err(|error| error.to_string())?
     }
 }
 
 #[tauri::command]
-fn preview_codex_pet_imports(session_id: String) -> Result<PetImportPreviewBatch, String> {
-    ConfigStore::from_home()
-        .and_then(|store| {
-            let locale = store.effective_locale()?;
-            let home = dirs::home_dir().ok_or(config_store::StoreError::MissingHome)?;
-            pet_import::preview_codex_imports(&store, &session_id, &home.join(".codex/pets"))
-                .map(|batch| pet_import::localize_preview_batch_partial_errors(batch, locale))
-        })
-        .map_err(localize_store_error)
+async fn preview_codex_pet_imports(session_id: String) -> Result<PetImportPreviewBatch, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        ConfigStore::from_home()
+            .and_then(|store| {
+                let locale = store.effective_locale()?;
+                let home = dirs::home_dir().ok_or(config_store::StoreError::MissingHome)?;
+                pet_import::preview_codex_imports(&store, &session_id, &home.join(".codex/pets"))
+                    .map(|batch| pet_import::localize_preview_batch_partial_errors(batch, locale))
+            })
+            .map_err(localize_store_error)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-fn preview_pet_import_folders(
+async fn preview_pet_import_folders(
     session_id: String,
     folder_paths: Vec<String>,
 ) -> Result<PetImportPreviewBatch, String> {
-    let paths = folder_paths
-        .into_iter()
-        .map(PathBuf::from)
-        .collect::<Vec<_>>();
-    ConfigStore::from_home()
-        .and_then(|store| {
-            let locale = store.effective_locale()?;
-            pet_import::preview_folder_imports(&store, &session_id, &paths)
-                .map(|batch| pet_import::localize_preview_batch_partial_errors(batch, locale))
-        })
-        .map_err(localize_store_error)
+    tauri::async_runtime::spawn_blocking(move || {
+        let paths = folder_paths
+            .into_iter()
+            .map(PathBuf::from)
+            .collect::<Vec<_>>();
+        ConfigStore::from_home()
+            .and_then(|store| {
+                let locale = store.effective_locale()?;
+                pet_import::preview_folder_imports(&store, &session_id, &paths)
+                    .map(|batch| pet_import::localize_preview_batch_partial_errors(batch, locale))
+            })
+            .map_err(localize_store_error)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-fn commit_pet_import_previews(
+async fn commit_pet_import_previews(
     app: tauri::AppHandle,
     session_id: String,
     preview_ids: Vec<String>,
 ) -> Result<PetImportCommitResult, String> {
-    let result = ConfigStore::from_home()
-        .and_then(|store| {
-            let locale = store.effective_locale()?;
-            pet_import::commit_import_previews(&store, &session_id, &preview_ids)
-                .map(|result| pet_import::localize_commit_result_partial_errors(result, locale))
-        })
-        .map_err(localize_store_error)?;
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        ConfigStore::from_home()
+            .and_then(|store| {
+                let locale = store.effective_locale()?;
+                pet_import::commit_import_previews(&store, &session_id, &preview_ids)
+                    .map(|result| pet_import::localize_commit_result_partial_errors(result, locale))
+            })
+            .map_err(localize_store_error)
+    })
+    .await
+    .map_err(|error| error.to_string())??;
     emit_app_state_changed(&app, &result.state)?;
     Ok(result)
 }
 
 #[tauri::command]
-fn discard_pet_import_previews(session_id: String) -> Result<(), String> {
-    ConfigStore::from_home()
-        .and_then(|store| pet_import::discard_import_session(&store, &session_id))
-        .map_err(localize_store_error)
+async fn discard_pet_import_previews(session_id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        ConfigStore::from_home()
+            .and_then(|store| pet_import::discard_import_session(&store, &session_id))
+            .map_err(localize_store_error)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -611,33 +681,47 @@ fn get_downloads_dir() -> Option<String> {
 }
 
 #[tauri::command]
-fn import_pet_files(
+async fn import_pet_files(
     app: tauri::AppHandle,
     manifest_json: String,
     sprite_file_name: String,
     sprite_bytes: Vec<u8>,
 ) -> Result<AppState, String> {
-    let state = ConfigStore::from_home()
-        .and_then(|store| store.import_pet_files(&manifest_json, &sprite_file_name, sprite_bytes))
-        .map_err(localize_store_error)?;
+    let state = tauri::async_runtime::spawn_blocking(move || {
+        ConfigStore::from_home()
+            .and_then(|store| {
+                store.import_pet_files(&manifest_json, &sprite_file_name, sprite_bytes)
+            })
+            .map_err(localize_store_error)
+    })
+    .await
+    .map_err(|error| error.to_string())??;
     emit_app_state_changed(&app, &state)?;
     Ok(state)
 }
 
 #[tauri::command]
-fn import_pet_folder(app: tauri::AppHandle, folder_path: String) -> Result<AppState, String> {
-    let state = ConfigStore::from_home()
-        .and_then(|store| store.import_pet_folder(&PathBuf::from(folder_path)))
-        .map_err(localize_store_error)?;
+async fn import_pet_folder(app: tauri::AppHandle, folder_path: String) -> Result<AppState, String> {
+    let state = tauri::async_runtime::spawn_blocking(move || {
+        ConfigStore::from_home()
+            .and_then(|store| store.import_pet_folder(&PathBuf::from(folder_path)))
+            .map_err(localize_store_error)
+    })
+    .await
+    .map_err(|error| error.to_string())??;
     emit_app_state_changed(&app, &state)?;
     Ok(state)
 }
 
 #[tauri::command]
-fn remove_pet(app: tauri::AppHandle, pet_id: String) -> Result<AppState, String> {
-    let state = ConfigStore::from_home()
-        .and_then(|store| store.remove_pet(&pet_id))
-        .map_err(localize_store_error)?;
+async fn remove_pet(app: tauri::AppHandle, pet_id: String) -> Result<AppState, String> {
+    let state = tauri::async_runtime::spawn_blocking(move || {
+        ConfigStore::from_home()
+            .and_then(|store| store.remove_pet(&pet_id))
+            .map_err(localize_store_error)
+    })
+    .await
+    .map_err(|error| error.to_string())??;
     emit_app_state_changed(&app, &state)?;
     Ok(state)
 }
@@ -750,19 +834,83 @@ fn reveal_settings_window(
     Ok(())
 }
 
+fn cancel_settings_window_idle_destroy(app: &AppHandle) {
+    if let Some(lifecycle) = app.try_state::<SettingsWindowLifecycle>() {
+        let mut generation = lifecycle
+            .hide_generation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *generation = generation.wrapping_add(1);
+    }
+}
+
+fn schedule_settings_window_idle_destroy(app: &AppHandle, timeout: Duration) {
+    let Some(lifecycle) = app.try_state::<SettingsWindowLifecycle>() else {
+        return;
+    };
+    let active_generation = {
+        let mut generation = lifecycle
+            .hide_generation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *generation = generation.wrapping_add(1);
+        *generation
+    };
+
+    let app_clone = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(timeout);
+        let should_destroy = app_clone
+            .try_state::<SettingsWindowLifecycle>()
+            .is_some_and(|state| {
+                *state
+                    .hide_generation
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    == active_generation
+            });
+        if !should_destroy {
+            return;
+        }
+        let app_for_main = app_clone.clone();
+        let _ = app_clone.run_on_main_thread(move || {
+            let still_idle = app_for_main
+                .try_state::<SettingsWindowLifecycle>()
+                .is_some_and(|state| {
+                    *state
+                        .hide_generation
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        == active_generation
+                });
+            if !still_idle {
+                return;
+            }
+            if let Some(window) = app_for_main.get_webview_window("settings") {
+                if matches!(window.is_visible(), Ok(false)) {
+                    let _ = window.destroy();
+                }
+            }
+        });
+    });
+}
+
 fn show_settings_window_with_initial_section(
     app: &tauri::AppHandle,
     initial_section: Option<&str>,
 ) -> Result<(), String> {
+    cancel_settings_window_idle_destroy(app);
     let (window, created) = get_or_create_settings_window(app, initial_section)?;
     if !created {
-        if let Some(section) = initial_section {
+        let target_section = initial_section.unwrap_or(SETTINGS_SECTION_PETS);
+        let already_visible = window.is_visible().unwrap_or(false);
+        if initial_section.is_some() || !already_visible {
             // Existing settings webviews already have a listener. Emit before
             // showing so the target tab can paint before the OS reveals it.
             app.emit_to(
                 EventTarget::webview_window("settings"),
                 SETTINGS_NAVIGATE_EVENT,
-                section,
+                target_section,
             )
             .map_err(|error| error.to_string())?;
             std::thread::sleep(SETTINGS_NAVIGATE_PAINT_DELAY);
@@ -1003,47 +1151,175 @@ fn dev_log_agent_auto_install(summary: &agents::AutoInstallSummary) {
     );
 }
 
-#[tauri::command]
-fn list_agent_adapters() -> Result<Vec<AdapterSummary>, String> {
+fn compute_agent_adapters_blocking() -> Result<Vec<AdapterSummary>, String> {
     let store = ConfigStore::from_home().map_err(localize_store_error)?;
     AgentManager::from_home(store.root())
         .and_then(|manager| manager.list())
         .map_err(localize_adapter_error)
 }
 
-#[tauri::command]
-fn install_agent_adapter(adapter_id: String) -> Result<AdapterOperationResult, String> {
-    let store = ConfigStore::from_home().map_err(localize_store_error)?;
-    let result = AgentManager::from_home(store.root())
-        .and_then(|manager| manager.install(&adapter_id))
-        .map_err(localize_adapter_error)?;
-    let _ = store.set_onboarding_complete(true);
-    Ok(result)
+fn update_cached_adapter(app: &AppHandle, updated: &AdapterSummary) {
+    let Some(cache) = app.try_state::<AdapterListCache>() else {
+        return;
+    };
+    let mut guard = cache
+        .adapters
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(list) = guard.as_mut() {
+        if let Some(existing) = list.iter_mut().find(|item| item.id == updated.id) {
+            *existing = updated.clone();
+        }
+    }
+}
+
+fn invalidate_cached_adapters(app: &AppHandle) {
+    if let Some(cache) = app.try_state::<AdapterListCache>() {
+        *cache
+            .adapters
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+}
+
+fn spawn_refresh_cached_adapters(app: AppHandle) {
+    tauri::async_runtime::spawn_blocking(move || {
+        let Ok(fresh) = compute_agent_adapters_blocking() else {
+            return;
+        };
+        let changed = if let Some(cache) = app.try_state::<AdapterListCache>() {
+            let mut guard = cache
+                .adapters
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let differs = guard.as_ref() != Some(&fresh);
+            if differs {
+                *guard = Some(fresh.clone());
+            }
+            differs
+        } else {
+            false
+        };
+        if changed {
+            let _ = app.emit_to(
+                EventTarget::webview_window("settings"),
+                ADAPTERS_CHANGED_EVENT,
+                &fresh,
+            );
+        }
+    });
 }
 
 #[tauri::command]
-fn uninstall_agent_adapter(
+async fn list_agent_adapters(app: tauri::AppHandle) -> Result<Vec<AdapterSummary>, String> {
+    if let Some(cache) = app.try_state::<AdapterListCache>() {
+        let cached = cache
+            .adapters
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(adapters) = cached {
+            spawn_refresh_cached_adapters(app);
+            return Ok(adapters);
+        }
+    }
+
+    let fresh = tauri::async_runtime::spawn_blocking(compute_agent_adapters_blocking)
+        .await
+        .map_err(|error| error.to_string())??;
+    if let Some(cache) = app.try_state::<AdapterListCache>() {
+        *cache
+            .adapters
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(fresh.clone());
+    }
+    Ok(fresh)
+}
+
+#[tauri::command]
+async fn install_agent_adapter(
     app: tauri::AppHandle,
     adapter_id: String,
 ) -> Result<AdapterOperationResult, String> {
-    let store = ConfigStore::from_home().map_err(localize_store_error)?;
-    let result = AgentManager::from_home(store.root())
-        .and_then(|manager| manager.uninstall(&adapter_id))
-        .map_err(localize_adapter_error)?;
-    if let Some(runtime) = app.try_state::<RuntimeManager>() {
-        emit_runtime_update(&app, runtime.clear_agent_messages(&adapter_id));
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let store = ConfigStore::from_home().map_err(localize_store_error)?;
+        let result = AgentManager::from_home(store.root())
+            .and_then(|manager| manager.install(&adapter_id))
+            .map_err(localize_adapter_error)?;
+        let _ = store.set_onboarding_complete(true);
+        Ok(result)
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+
+    match result {
+        Ok(ok) => {
+            update_cached_adapter(&app, &ok.adapter);
+            Ok(ok)
+        }
+        Err(err) => {
+            invalidate_cached_adapters(&app);
+            Err(err)
+        }
     }
-    Ok(result)
 }
 
 #[tauri::command]
-fn repair_agent_adapter(adapter_id: String) -> Result<AdapterOperationResult, String> {
-    let store = ConfigStore::from_home().map_err(localize_store_error)?;
-    let result = AgentManager::from_home(store.root())
-        .and_then(|manager| manager.repair(&adapter_id))
-        .map_err(localize_adapter_error)?;
-    let _ = store.set_onboarding_complete(true);
-    Ok(result)
+async fn uninstall_agent_adapter(
+    app: tauri::AppHandle,
+    adapter_id: String,
+) -> Result<AdapterOperationResult, String> {
+    let id_for_worker = adapter_id.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let store = ConfigStore::from_home().map_err(localize_store_error)?;
+        AgentManager::from_home(store.root())
+            .and_then(|manager| manager.uninstall(&id_for_worker))
+            .map_err(localize_adapter_error)
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+
+    match result {
+        Ok(ok) => {
+            update_cached_adapter(&app, &ok.adapter);
+            if let Some(runtime) = app.try_state::<RuntimeManager>() {
+                emit_runtime_update(&app, runtime.clear_agent_messages(&adapter_id));
+            }
+            Ok(ok)
+        }
+        Err(err) => {
+            invalidate_cached_adapters(&app);
+            Err(err)
+        }
+    }
+}
+
+#[tauri::command]
+async fn repair_agent_adapter(
+    app: tauri::AppHandle,
+    adapter_id: String,
+) -> Result<AdapterOperationResult, String> {
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let store = ConfigStore::from_home().map_err(localize_store_error)?;
+        let result = AgentManager::from_home(store.root())
+            .and_then(|manager| manager.repair(&adapter_id))
+            .map_err(localize_adapter_error)?;
+        let _ = store.set_onboarding_complete(true);
+        Ok(result)
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+
+    match result {
+        Ok(ok) => {
+            update_cached_adapter(&app, &ok.adapter);
+            Ok(ok)
+        }
+        Err(err) => {
+            invalidate_cached_adapters(&app);
+            Err(err)
+        }
+    }
 }
 
 pub fn run() {
@@ -1066,6 +1342,8 @@ pub fn run() {
     let app = builder
         .setup(|app| {
             configure_builtin_assets(app);
+            app.manage(AdapterListCache::default());
+            app.manage(SettingsWindowLifecycle::default());
             let store = ConfigStore::from_home()?;
             // ensure_ready already builds the complete startup snapshot. Reuse
             // it for window sizing, menus, and the initial frontend event so
@@ -1073,6 +1351,7 @@ pub fn run() {
             let startup_app_state = store.ensure_ready()?;
             let manager = AgentManager::from_home(store.root())?;
             let _ = run_agent_auto_install_once(&store, &manager)?;
+            spawn_refresh_cached_adapters(app.handle().clone());
             install_tray_menu(app, startup_app_state.locale)?;
             install_app_menu(app, startup_app_state.locale)?;
             let handle = app.handle().clone();
@@ -1113,8 +1392,18 @@ pub fn run() {
                 match window.label() {
                     "settings" => {
                         api.prevent_close();
-                        let _ = window.destroy();
-                        schedule_pet_window_z_order_reassertions(window.app_handle());
+                        let handle = window.app_handle();
+                        let _ = window.hide();
+                        let _ = handle.emit_to(
+                            EventTarget::webview_window("settings"),
+                            SETTINGS_WINDOW_HIDDEN_EVENT,
+                            (),
+                        );
+                        schedule_settings_window_idle_destroy(
+                            handle,
+                            SETTINGS_IDLE_DESTROY_TIMEOUT,
+                        );
+                        schedule_pet_window_z_order_reassertions(handle);
                     }
                     "pet" => {
                         // Same rationale as the tray quit handler; see comment

@@ -6,8 +6,9 @@ use crate::{
     },
     i18n::{default_locale, Locale, LocalePreference},
     pet_package::{
-        collect_pet_sounds, find_sprite_path, parse_runtime_pet_id, system_pet_id, user_pet_id,
-        PetManifest, PetNamespace, PetPackage, PetSummary,
+        collect_pet_sounds, ensure_cached_preview, find_preview_path, find_sprite_path,
+        parse_runtime_pet_id, system_pet_id, user_pet_id, PetManifest, PetNamespace, PetPackage,
+        PetSummary,
     },
     pet_registry::{BUILTIN_PET_ID, BUILTIN_SOUND_PACK_ID, PRIORITY_BUILTIN_PET_IDS},
     sound_pack::{
@@ -27,6 +28,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Mutex, OnceLock,
     },
+    time::UNIX_EPOCH,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -62,13 +64,30 @@ pub struct PetImportResult {
     pub pets: Vec<PetSummary>,
 }
 
+type DirFingerprint = Vec<(String, u64, u128)>;
+
 static BUILTIN_PETS_DIR: OnceLock<PathBuf> = OnceLock::new();
 static BUILTIN_SOUNDS_DIR: OnceLock<PathBuf> = OnceLock::new();
 static BUILTIN_PETS_CACHE: OnceLock<Mutex<HashMap<PathBuf, Vec<(String, PetPackage)>>>> =
     OnceLock::new();
 static BUILTIN_SOUNDS_CACHE: OnceLock<Mutex<HashMap<PathBuf, Vec<(String, SoundPack)>>>> =
     OnceLock::new();
+static USER_PETS_CACHE: OnceLock<
+    Mutex<HashMap<PathBuf, (DirFingerprint, Vec<(String, PetPackage)>)>>,
+> = OnceLock::new();
+static USER_SOUNDS_CACHE: OnceLock<
+    Mutex<HashMap<PathBuf, (DirFingerprint, Vec<(String, SoundPack)>)>>,
+> = OnceLock::new();
 static CONFIG_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn invalidate_user_pets_cache(pets_dir: &Path) {
+    if let Some(cache) = USER_PETS_CACHE.get() {
+        cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(pets_dir);
+    }
+}
 
 pub fn strip_windows_verbatim_disk_prefix(path: PathBuf) -> PathBuf {
     if let Some(raw) = path.to_str() {
@@ -304,7 +323,34 @@ impl ConfigStore {
     }
 
     fn scan_user_pets(&self) -> Result<Vec<(String, PetPackage)>, StoreError> {
-        scan_packages_with_storage_ids(&self.pets_dir())
+        let pets_dir = self.pets_dir();
+        let fingerprint = compute_pets_dir_fingerprint(&pets_dir);
+        let cache = USER_PETS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(fp) = fingerprint.as_ref() {
+            if let Some((cached_fp, cached_packages)) = cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&pets_dir)
+                .cloned()
+            {
+                if &cached_fp == fp {
+                    return Ok(cached_packages);
+                }
+            }
+        }
+
+        let previews_dir = self.pet_previews_dir();
+        let mut scanned = scan_packages_with_storage_ids(&pets_dir)?;
+        for (_storage_id, package) in &mut scanned {
+            package.preview_path = ensure_cached_preview(package, &previews_dir);
+        }
+        if let Some(fp) = fingerprint {
+            cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(pets_dir, (fp, scanned.clone()));
+        }
+        Ok(scanned)
     }
 
     fn scan_builtin_pets(&self) -> Result<Vec<(String, PetPackage)>, StoreError> {
@@ -320,7 +366,13 @@ impl ConfigStore {
         {
             return Ok(cached);
         }
-        let scanned = scan_packages_with_storage_ids(dir)?;
+        let previews_dir = self.pet_previews_dir();
+        let mut scanned = scan_packages_with_storage_ids(dir)?;
+        for (_storage_id, package) in &mut scanned {
+            if package.preview_path.is_none() {
+                package.preview_path = ensure_cached_preview(package, &previews_dir);
+            }
+        }
         cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -329,7 +381,30 @@ impl ConfigStore {
     }
 
     fn scan_user_sound_packs(&self) -> Result<Vec<(String, SoundPack)>, StoreError> {
-        Ok(scan_sound_packs_with_storage_ids(&self.sounds_dir())?)
+        let sounds_dir = self.sounds_dir();
+        let fingerprint = compute_sounds_dir_fingerprint(&sounds_dir);
+        let cache = USER_SOUNDS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(fp) = fingerprint.as_ref() {
+            if let Some((cached_fp, cached_packs)) = cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&sounds_dir)
+                .cloned()
+            {
+                if &cached_fp == fp {
+                    return Ok(cached_packs);
+                }
+            }
+        }
+
+        let scanned = scan_sound_packs_with_storage_ids(&sounds_dir)?;
+        if let Some(fp) = fingerprint {
+            cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(sounds_dir, (fp, scanned.clone()));
+        }
+        Ok(scanned)
     }
 
     fn scan_builtin_sound_packs(&self) -> Result<Vec<(String, SoundPack)>, StoreError> {
@@ -456,9 +531,13 @@ impl ConfigStore {
     }
 
     pub fn list_codex_pets(&self, codex_pets_dir: &Path) -> Result<Vec<PetSummary>, StoreError> {
+        let previews_dir = self.pet_previews_dir();
         let mut pets = scan_packages_with_storage_ids(codex_pets_dir)?
             .into_iter()
-            .map(|(storage_id, package)| package.summary(PetNamespace::User, &storage_id))
+            .map(|(storage_id, mut package)| {
+                package.preview_path = ensure_cached_preview(&package, &previews_dir);
+                package.summary(PetNamespace::User, &storage_id)
+            })
             .collect::<Vec<_>>();
 
         pets.sort_by(|left, right| left.display_name.cmp(&right.display_name));
@@ -477,6 +556,7 @@ impl ConfigStore {
         validate_pet_storage_id(&storage_id)?;
         validate_pet_storage_id(&package.manifest.id)?;
         copy_pet_package(&source_dir, &self.pets_dir().join(&storage_id), &package)?;
+        invalidate_user_pets_cache(&self.pets_dir());
         self.select_pet(&user_pet_id(&storage_id))
     }
 
@@ -516,6 +596,9 @@ impl ConfigStore {
             }
             copy_pet_package(&source_dir, &self.pets_dir().join(storage_id), &package)?;
             imported += 1;
+        }
+        if imported > 0 {
+            invalidate_user_pets_cache(&self.pets_dir());
         }
 
         Ok(PetImportResult {
@@ -559,6 +642,7 @@ impl ConfigStore {
         let target_dir = self.pets_dir().join(&manifest.id);
         if target_dir.exists() {
             fs::remove_dir_all(&target_dir)?;
+            invalidate_user_pets_cache(&self.pets_dir());
         }
         fs::create_dir_all(&target_dir)?;
         fs::write(
@@ -566,6 +650,7 @@ impl ConfigStore {
             serde_json::to_vec_pretty(&manifest)?,
         )?;
         fs::write(target_dir.join(sprite_name), sprite_bytes)?;
+        invalidate_user_pets_cache(&self.pets_dir());
 
         self.select_pet(&user_pet_id(&manifest.id))
     }
@@ -596,6 +681,7 @@ impl ConfigStore {
 
         let target_dir = self.pets_dir().join(&package.manifest.id);
         copy_pet_package(source_dir, &target_dir, &package)?;
+        invalidate_user_pets_cache(&self.pets_dir());
 
         self.select_pet(&user_pet_id(&package.manifest.id))
     }
@@ -615,6 +701,7 @@ impl ConfigStore {
         }
 
         fs::remove_dir_all(&target_dir)?;
+        invalidate_user_pets_cache(&self.pets_dir());
 
         let mut config = self.load_or_create_config()?;
         if config.current_pet_id == pet_id {
@@ -709,6 +796,10 @@ impl ConfigStore {
 
     pub fn import_previews_dir(&self) -> PathBuf {
         self.root.join("import-previews")
+    }
+
+    pub fn pet_previews_dir(&self) -> PathBuf {
+        self.root.join("pet-previews")
     }
 
     pub fn pets_dir(&self) -> PathBuf {
@@ -994,7 +1085,13 @@ pub(crate) fn copy_pet_package_for_import(
     target_dir: &Path,
     package: &PetPackage,
 ) -> Result<(), StoreError> {
-    copy_pet_package(source_dir, target_dir, package)
+    let result = copy_pet_package(source_dir, target_dir, package);
+    if result.is_ok() {
+        if let Some(parent) = target_dir.parent() {
+            invalidate_user_pets_cache(parent);
+        }
+    }
+    result
 }
 
 fn sibling_work_dir(target_dir: &Path, suffix: &str) -> Result<PathBuf, StoreError> {
@@ -1124,15 +1221,142 @@ fn read_pet_package(dir: &Path) -> Option<PetPackage> {
         manifest.slug = manifest.id.clone();
     }
     let sprite_path = find_sprite_path(dir)?;
+    let preview_path = find_preview_path(dir);
     let sounds = collect_pet_sounds(&manifest, dir);
 
     Some(PetPackage {
         manifest,
         sprite_path,
+        preview_path,
         sounds,
     })
 }
 
 pub(crate) fn read_pet_package_for_import(dir: &Path) -> Option<PetPackage> {
     read_pet_package(dir)
+}
+
+fn record_path_stamp(entries: &mut DirFingerprint, key: String, path: &Path) {
+    if let Ok(metadata) = fs::symlink_metadata(path) {
+        let modified_nanos = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let type_tag = if metadata.file_type().is_symlink() {
+            1_u64 << 62
+        } else if metadata.is_dir() {
+            1_u64 << 61
+        } else {
+            0
+        };
+        entries.push((key, metadata.len() | type_tag, modified_nanos));
+    }
+}
+
+fn compute_pets_dir_fingerprint(dir: &Path) -> Option<DirFingerprint> {
+    if !dir.exists() {
+        return Some(Vec::new());
+    }
+    let mut subdirs: Vec<(String, PathBuf)> = fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let name = path.file_name()?.to_str()?.to_string();
+            Some((name, path))
+        })
+        .collect();
+    subdirs.sort_by(|left, right| left.0.cmp(&right.0));
+
+    let mut fingerprint = Vec::new();
+    for (name, subdir) in subdirs {
+        record_path_stamp(&mut fingerprint, format!("entry:{name}"), &subdir);
+        if !subdir.is_dir() {
+            continue;
+        }
+        for file_name in [
+            "pet.json",
+            "spritesheet.webp",
+            "spritesheet.png",
+            "preview.webp",
+            "preview.png",
+        ] {
+            record_path_stamp(
+                &mut fingerprint,
+                format!("file:{name}/{file_name}"),
+                &subdir.join(file_name),
+            );
+        }
+        let sound_dir = subdir.join("copet").join("sound");
+        if sound_dir.exists() {
+            record_path_stamp(&mut fingerprint, format!("sdir:{name}"), &sound_dir);
+            if let Ok(sound_entries) = fs::read_dir(&sound_dir) {
+                let mut files: Vec<(String, PathBuf)> = sound_entries
+                    .flatten()
+                    .filter_map(|entry| {
+                        let path = entry.path();
+                        let fname = path.file_name()?.to_str()?.to_string();
+                        Some((fname, path))
+                    })
+                    .collect();
+                files.sort_by(|left, right| left.0.cmp(&right.0));
+                for (fname, fpath) in files {
+                    record_path_stamp(&mut fingerprint, format!("sound:{name}/{fname}"), &fpath);
+                }
+            }
+        }
+    }
+
+    if let Some(sounds_sibling) = dir.parent().map(|root| root.join("sounds")) {
+        if sounds_sibling.exists() {
+            record_path_stamp(
+                &mut fingerprint,
+                "sibling:sounds".to_string(),
+                &sounds_sibling,
+            );
+        }
+    }
+
+    Some(fingerprint)
+}
+
+fn compute_sounds_dir_fingerprint(dir: &Path) -> Option<DirFingerprint> {
+    if !dir.exists() {
+        return Some(Vec::new());
+    }
+    let mut subdirs: Vec<(String, PathBuf)> = fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let name = path.file_name()?.to_str()?.to_string();
+            Some((name, path))
+        })
+        .collect();
+    subdirs.sort_by(|left, right| left.0.cmp(&right.0));
+
+    let mut fingerprint = Vec::new();
+    for (name, subdir) in subdirs {
+        record_path_stamp(&mut fingerprint, format!("entry:{name}"), &subdir);
+        if !subdir.is_dir() {
+            continue;
+        }
+        if let Ok(files) = fs::read_dir(&subdir) {
+            let mut items: Vec<(String, PathBuf)> = files
+                .flatten()
+                .filter_map(|entry| {
+                    let path = entry.path();
+                    let fname = path.file_name()?.to_str()?.to_string();
+                    Some((fname, path))
+                })
+                .collect();
+            items.sort_by(|left, right| left.0.cmp(&right.0));
+            for (fname, fpath) in items {
+                record_path_stamp(&mut fingerprint, format!("file:{name}/{fname}"), &fpath);
+            }
+        }
+    }
+    Some(fingerprint)
 }

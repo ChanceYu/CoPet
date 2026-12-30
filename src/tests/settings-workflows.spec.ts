@@ -694,6 +694,41 @@ test("pet package cards animate inline sprites while hovered", async ({
   await expect(installedSprite).toHaveAttribute("data-animated", "false");
 });
 
+test("pet package cards use static preview thumbnails until hovered", async ({
+  browser,
+}) => {
+  const gokuWithPreview: PetSummary = {
+    ...goku,
+    previewPath:
+      "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7",
+    spritePath:
+      "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7",
+  };
+  const harness = await createAppHarness(browser, {
+    state: {
+      currentPetId: copet.id,
+      pets: [copet, gokuWithPreview],
+      onboardingComplete: false,
+    },
+  });
+  const page = await harness.openPage("settings");
+  const card = page.locator(".pet-card").filter({ hasText: "Goku" });
+  const sprite = card.locator(".pet-sprite");
+
+  await expect(sprite).toHaveAttribute("data-sprite-source", "preview");
+  await expect(sprite).toHaveAttribute("data-animated", "false");
+
+  await card.hover();
+
+  await expect(sprite).toHaveAttribute("data-sprite-source", "sheet");
+  await expect(sprite).toHaveAttribute("data-animated", "true");
+  await expect(sprite).toHaveAttribute("data-pet-state", "waving");
+
+  await page.mouse.move(4, 4);
+  await expect(sprite).toHaveAttribute("data-sprite-source", "preview");
+  await expect(sprite).toHaveAttribute("data-animated", "false");
+});
+
 test("pet window size setting uses a slider and updates the pet window", async ({
   browser,
 }) => {

@@ -13,8 +13,11 @@ type AdapterAction =
   | "repair_agent_adapter"
   | "uninstall_agent_adapter";
 
+const ADAPTER_SKELETON_COUNT = 8;
+
 interface SettingsAgentsSectionProps {
   adapters: AdapterSummary[];
+  adaptersLoaded?: boolean;
   adapterBusyId: string | null;
   runAdapterAction: (
     adapter: AdapterSummary,
@@ -25,6 +28,7 @@ interface SettingsAgentsSectionProps {
 
 export function SettingsAgentsSection({
   adapters,
+  adaptersLoaded = true,
   adapterBusyId,
   runAdapterAction,
   t,
@@ -76,7 +80,29 @@ export function SettingsAgentsSection({
         {t("agentIntegrationsLead")}
       </p>
 
-      <ul className="adapter-card-list">
+      <ul
+        aria-busy={!adaptersLoaded && adapters.length === 0}
+        className="adapter-card-list"
+      >
+        {!adaptersLoaded && adapters.length === 0
+          ? Array.from({ length: ADAPTER_SKELETON_COUNT }, (_, index) => (
+              <li
+                aria-hidden="true"
+                className="adapter-card adapter-card-skeleton"
+                data-testid="adapter-card-skeleton"
+                key={`skeleton-${index}`}
+              >
+                <div className="adapter-card-media adapter-skeleton-block" />
+                <div className="adapter-card-body">
+                  <span className="adapter-skeleton-line adapter-skeleton-title" />
+                  <span className="adapter-skeleton-line adapter-skeleton-desc" />
+                </div>
+                <div className="adapter-card-control">
+                  <span className="adapter-skeleton-pill" />
+                </div>
+              </li>
+            ))
+          : null}
         {adapters.map((adapter) => {
           const iconUrl = agentIconUrl(adapter.id);
           const meta = agentMeta(adapter.id);

@@ -25,7 +25,9 @@ import { defaultPetWindowSize } from "../lib/petWindowUi";
 import { copetDevLog } from "../lib/devLogger";
 
 const APP_STATE_CHANGED_EVENT = "copet-app-state-changed";
+const ADAPTERS_CHANGED_EVENT = "copet-adapters-changed";
 const PET_WINDOW_VISIBILITY_CHANGED_EVENT = "copet-pet-window-visibility-changed";
+const ADAPTER_WARMUP_FALLBACK_MS = 320;
 
 let adaptersLoadPromise: Promise<void> | null = null;
 let petVisibleLoadPromise: Promise<void> | null = null;
@@ -64,7 +66,9 @@ function scheduleAfterFirstPaint(callback: () => void): () => void {
       if (typeof idleWindow.requestIdleCallback === "function") {
         idleId = idleWindow.requestIdleCallback(run, { timeout: 500 });
       } else {
-        timerId = window.setTimeout(run, 0);
+        // WKWebView lacks requestIdleCallback; avoid firing on frame 2 while
+        // first-screen thumbnails and layout are still settling.
+        timerId = window.setTimeout(run, ADAPTER_WARMUP_FALLBACK_MS);
       }
     });
   });
@@ -189,6 +193,12 @@ export function useBootstrapAppStore(): void {
 
     subscribe<boolean>(PET_WINDOW_VISIBILITY_CHANGED_EVENT, (payload) => {
       appStore.patch({ petVisible: payload, petVisibleLoaded: true });
+    });
+
+    subscribe<AdapterSummary[]>(ADAPTERS_CHANGED_EVENT, (payload) => {
+      if (Array.isArray(payload)) {
+        appStore.patch({ adapters: payload, adaptersLoaded: true });
+      }
     });
 
     void (async () => {
@@ -334,6 +344,7 @@ export function usePetVisible(enabled = false): boolean {
 
 export function useAdapters(enabled = false): {
   adapters: AdapterSummary[];
+  adaptersLoaded: boolean;
   busyId: string | null;
 } {
   const adapters = useAppSlice((s) => s.adapters);
@@ -343,7 +354,10 @@ export function useAdapters(enabled = false): {
     if (!enabled || adaptersLoaded) return;
     void loadAdaptersOnce();
   }, [enabled, adaptersLoaded]);
-  return useMemo(() => ({ adapters, busyId }), [adapters, busyId]);
+  return useMemo(
+    () => ({ adapters, adaptersLoaded, busyId }),
+    [adapters, adaptersLoaded, busyId],
+  );
 }
 
 export function useDeferredAdaptersWarmup(enabled = false): void {

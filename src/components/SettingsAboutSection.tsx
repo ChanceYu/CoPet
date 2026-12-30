@@ -1,4 +1,4 @@
-import copetLogoUrl from "../assets/logo.png";
+import copetLogoUrl from "../assets/logo-ui.webp";
 import { COPET_REPO_URL } from "../lib/appLinks";
 import { useOpenExternalUrl } from "../hooks/useOpenExternalUrl";
 
@@ -18,6 +18,7 @@ export function SettingsAboutSection({ t }: SettingsAboutSectionProps) {
             alt=""
             aria-hidden="true"
             className="settings-about-logo"
+            decoding="async"
             draggable={false}
             src={copetLogoUrl}
           />

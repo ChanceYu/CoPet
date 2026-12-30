@@ -5,7 +5,9 @@ use crate::{
         StoreError,
     },
     i18n::Locale,
-    pet_package::{user_pet_id, PetNamespace, PetPackage, PetSummary},
+    pet_package::{
+        ensure_cached_preview, find_preview_path, user_pet_id, PetNamespace, PetPackage, PetSummary,
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -151,8 +153,14 @@ pub fn preview_folder_imports(
                         continue;
                     }
 
-                    let preview =
-                        build_preview(&preview_id, storage_id, &source_dir, &target_dir, package);
+                    let preview = build_preview(
+                        store,
+                        &preview_id,
+                        storage_id,
+                        &source_dir,
+                        &target_dir,
+                        package,
+                    );
                     if let Err(error) = write_preview_metadata(&target_dir, &preview, storage_id) {
                         let _ = fs::remove_dir_all(&target_dir);
                         errors.push(format!("could not stage {}: {error}", source_dir.display()));
@@ -255,13 +263,14 @@ pub fn commit_import_previews(
             .file_name()
             .map(|name| target_dir.join(name))
             .unwrap_or_else(|| package.sprite_path.clone());
-        imported.push(
-            PetPackage {
-                sprite_path,
-                ..package
-            }
-            .summary(PetNamespace::User, &storage_id),
-        );
+        let mut installed_package = PetPackage {
+            sprite_path,
+            preview_path: find_preview_path(&target_dir),
+            ..package
+        };
+        installed_package.preview_path =
+            ensure_cached_preview(&installed_package, &store.pet_previews_dir());
+        imported.push(installed_package.summary(PetNamespace::User, &storage_id));
     }
 
     Ok(PetImportCommitResult {
@@ -395,6 +404,7 @@ fn localize_known_exact_partial_error_zh_cn(message: &str) -> Option<&'static st
 }
 
 fn build_preview(
+    store: &ConfigStore,
     preview_id: &str,
     storage_id: &str,
     source_dir: &Path,
@@ -406,11 +416,13 @@ fn build_preview(
         .file_name()
         .map(|name| target_dir.join(name))
         .unwrap_or_else(|| package.sprite_path.clone());
-    let summary = PetPackage {
+    let mut staged_package = PetPackage {
         sprite_path: staged_sprite_path,
+        preview_path: find_preview_path(target_dir).or_else(|| find_preview_path(source_dir)),
         ..package
-    }
-    .summary(PetNamespace::User, storage_id);
+    };
+    staged_package.preview_path = ensure_cached_preview(&staged_package, &store.pet_previews_dir());
+    let summary = staged_package.summary(PetNamespace::User, storage_id);
 
     PetImportPreview {
         preview_id: preview_id.to_string(),

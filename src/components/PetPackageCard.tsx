@@ -1,10 +1,39 @@
+import { convertFileSrc } from "@tauri-apps/api/core";
 import { Check, Trash2 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { MouseEvent as ReactMouseEvent, ReactNode } from "react";
 
 import type { PetSummary } from "../lib/appTypes";
 import { PetSprite } from "./PetSprite";
 import { Checkbox } from "./ui/checkbox";
+
+const HOVER_SPRITE_PRELOAD_DELAY_MS = 75;
+const decodedSpriteUrls = new Set<string>();
+
+function preloadSpriteSheet(url: string): Promise<void> {
+  if (decodedSpriteUrls.has(url)) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const img = new Image();
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      decodedSpriteUrls.add(url);
+      resolve();
+    };
+    img.onload = () => {
+      if (typeof img.decode === "function") {
+        img.decode().then(finish, finish);
+      } else {
+        finish();
+      }
+    };
+    img.onerror = finish;
+    img.src = url;
+  });
+}
 
 export type PetPackageCardProps = {
   active?: boolean;
@@ -41,8 +70,45 @@ export function PetPackageCard({
   strings,
 }: PetPackageCardProps) {
   const [isHovered, setIsHovered] = useState(false);
+  const hasPreview = Boolean(pet.previewPath);
+  const spriteUrl = useMemo(
+    () => convertFileSrc(pet.spritePath),
+    [pet.spritePath],
+  );
+  const [spriteReady, setSpriteReady] = useState(
+    () => !hasPreview || decodedSpriteUrls.has(spriteUrl),
+  );
+
+  useEffect(() => {
+    setSpriteReady(!hasPreview || decodedSpriteUrls.has(spriteUrl));
+  }, [hasPreview, spriteUrl]);
+
+  useEffect(() => {
+    if (!isHovered || !hasPreview || spriteReady) {
+      return;
+    }
+    let cancelled = false;
+    const timerId = window.setTimeout(() => {
+      void preloadSpriteSheet(spriteUrl).then(() => {
+        if (!cancelled) {
+          setSpriteReady(true);
+        }
+      });
+    }, HOVER_SPRITE_PRELOAD_DELAY_MS);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timerId);
+    };
+  }, [hasPreview, isHovered, spriteReady, spriteUrl]);
+
+  const animateHover = isHovered && (!hasPreview || spriteReady);
   const cardComposed = {
-    bodySpriteRow: active || isHovered ? "waving" : "idle",
+    bodySpriteRow: animateHover
+      ? "waving"
+      : active && !hasPreview
+        ? "waving"
+        : "idle",
     emotionOverlay: null,
     dragging: false,
   } as const;
@@ -118,10 +184,11 @@ export function PetPackageCard({
       >
         <span className="pet-card-preview">
           <PetSprite
-            animated={isHovered}
+            animated={animateHover}
             pet={pet}
             composed={cardComposed}
             scale={0.34}
+            usePreview={hasPreview && !animateHover}
           />
         </span>
         <span className="pet-card-copy">

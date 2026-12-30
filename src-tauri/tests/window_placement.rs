@@ -342,7 +342,7 @@ mod subject {
     }
 
     #[test]
-    fn settings_close_request_destroys_window_instead_of_hiding() {
+    fn settings_close_request_hides_window_and_schedules_idle_destroy() {
         let source = include_str!("../src/lib.rs");
         let close_requested_handler = source
             .split("if let tauri::WindowEvent::CloseRequested")
@@ -355,8 +355,11 @@ mod subject {
             .and_then(|rest| rest.split("\"pet\" => {").next())
             .expect("settings close branch should exist");
 
-        assert!(settings_branch.contains("window.destroy()"));
-        assert!(!settings_branch.contains("window.hide()"));
+        assert!(settings_branch.contains("window.hide()"));
+        assert!(settings_branch.contains("SETTINGS_WINDOW_HIDDEN_EVENT"));
+        assert!(settings_branch.contains("schedule_settings_window_idle_destroy"));
+        assert!(!settings_branch.contains("window.destroy()"));
+        assert!(source.contains("cancel_settings_window_idle_destroy"));
     }
 
     #[test]

@@ -233,3 +233,88 @@ test("reopening settings returns to Pets section (non-persistent)", async ({
     "true",
   );
 });
+
+test("Agents section loads in parallel without waiting for slow get_app_state", async ({
+  browser,
+}) => {
+  const harness = await createAppHarness(browser, {
+    adapters: [codexAdapter],
+    commandDelayMs: {
+      get_app_state: 1_500,
+    },
+  });
+  const page = await harness.openPage("settings", {
+    initialSettingsSection: "agents",
+  });
+
+  await expect(page.getByRole("tab", { name: "Agents" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  await expect(page.getByRole("switch", { name: "Codex" })).toBeVisible({
+    timeout: 500,
+  });
+  expect(harness.invocations("list_agent_adapters")).toHaveLength(1);
+});
+
+test("Agents section shows skeleton placeholders before adapters load and applies background updates", async ({
+  browser,
+}) => {
+  const harness = await createAppHarness(browser, {
+    adapters: [codexAdapter],
+    commandDelayMs: {
+      list_agent_adapters: 400,
+    },
+  });
+  const page = await harness.openPage("settings", {
+    initialSettingsSection: "agents",
+  });
+
+  await expect(page.getByTestId("adapter-card-skeleton")).toHaveCount(8);
+  await expect(page.getByRole("switch", { name: "Codex" })).toBeVisible();
+  await expect(page.getByTestId("adapter-card-skeleton")).toHaveCount(0);
+
+  await page.evaluate(
+    ({ event, payload }) => window.__copetTestEmit(event, payload),
+    {
+      event: "copet-adapters-changed",
+      payload: [
+        {
+          ...codexAdapter,
+          installed: true,
+          healthy: true,
+          message: "CoPet hook installed",
+        },
+      ],
+    },
+  );
+  await expect(page.getByRole("switch", { name: "Codex" })).toHaveAttribute(
+    "aria-checked",
+    "true",
+  );
+});
+
+test("hidden keep-alive event resets settings back to Pets section", async ({
+  browser,
+}) => {
+  const harness = await createAppHarness(browser, {
+    adapters: [codexAdapter],
+  });
+  const page = await harness.openPage("settings");
+
+  await page.getByRole("tab", { name: "Agents" }).click();
+  await expect(page.getByRole("tab", { name: "Agents" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+
+  await page.evaluate(
+    ({ event }) => window.__copetTestEmit(event, null),
+    { event: "copet-settings-window-hidden" },
+  );
+
+  await expect(page.getByRole("tab", { name: "Pets" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+});

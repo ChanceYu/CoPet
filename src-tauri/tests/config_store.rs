@@ -1043,6 +1043,69 @@ fn strip_windows_verbatim_disk_prefix_normalizes_canonicalized_drive_paths() {
     );
 }
 
+#[test]
+fn list_pets_exposes_pregenerated_preview_thumbnails_for_all_builtins() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = make_store(&temp);
+    let pets = store.list_pets().unwrap();
+
+    assert!(!pets.is_empty());
+    for pet in pets.iter().filter(|pet| pet.built_in) {
+        let preview_path = pet
+            .preview_path
+            .as_deref()
+            .unwrap_or_else(|| panic!("expected preview_path for built-in pet {}", pet.id));
+        assert!(
+            Path::new(preview_path).is_file(),
+            "built-in preview file missing at {preview_path}"
+        );
+        assert!(preview_path.ends_with("preview.webp"));
+    }
+}
+
+#[test]
+fn list_pets_caches_user_pet_preview_outside_package_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = make_store(&temp);
+    store.ensure_ready().unwrap();
+
+    let user_pet_dir = store.pets_dir().join("custom-orange");
+    fs::create_dir_all(&user_pet_dir).unwrap();
+    fs::write(
+        user_pet_dir.join("pet.json"),
+        r#"{
+  "id": "custom-orange",
+  "displayName": "Custom Orange",
+  "spritesheetPath": "spritesheet.webp",
+  "frameWidth": 192,
+  "frameHeight": 208
+}"#,
+    )
+    .unwrap();
+    fs::copy(
+        builtin_pets_dir().join("orange-cat/spritesheet.webp"),
+        user_pet_dir.join("spritesheet.webp"),
+    )
+    .unwrap();
+
+    let pets = store.list_pets().unwrap();
+    let custom = pets
+        .iter()
+        .find(|pet| pet.id == "user:custom-orange")
+        .unwrap();
+    let preview_path = PathBuf::from(
+        custom
+            .preview_path
+            .as_deref()
+            .expect("expected cached preview_path for user pet"),
+    );
+
+    assert!(preview_path.is_file());
+    assert!(preview_path.starts_with(store.pet_previews_dir()));
+    // User pet package directory keeps only pet.json + spritesheet.webp.
+    assert_eq!(fs::read_dir(&user_pet_dir).unwrap().count(), 2);
+}
+
 fn create_user_pet(root: &Path, id: &str, display_name: &str) {
     let dir = root.join("pets").join(id);
     create_pet_package(&dir, id, display_name);

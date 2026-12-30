@@ -5,7 +5,10 @@ use serde_json::{json, Value};
 use std::{
     env, fs, io,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -125,6 +128,7 @@ pub struct AgentManager {
     executable_search_paths: Vec<PathBuf>,
     app_search_roots: Vec<PathBuf>,
     hook_binary: PathBuf,
+    list_scoped_t3_cache: Arc<Mutex<Option<Option<bool>>>>,
 }
 
 impl AgentManager {
@@ -162,6 +166,7 @@ impl AgentManager {
             app_search_roots,
             home,
             hook_binary: default_hook_binary(),
+            list_scoped_t3_cache: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -176,6 +181,7 @@ impl AgentManager {
             executable_search_paths,
             app_search_roots: Vec::new(),
             hook_binary: default_hook_binary(),
+            list_scoped_t3_cache: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -190,10 +196,19 @@ impl AgentManager {
     }
 
     pub fn list(&self) -> Result<Vec<AdapterSummary>, AdapterError> {
-        ADAPTERS
+        *self
+            .list_scoped_t3_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(None);
+        let result = ADAPTERS
             .iter()
             .map(|adapter| self.inspect(adapter.id()))
-            .collect()
+            .collect();
+        *self
+            .list_scoped_t3_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        result
     }
 
     pub fn inspect(&self, id: &str) -> Result<AdapterSummary, AdapterError> {
@@ -373,11 +388,29 @@ impl AgentManager {
     }
 
     pub(crate) fn t3_code_present(&self) -> bool {
-        t3_userdata_dir(&self.home).is_dir()
+        if let Some(cached) = self
+            .list_scoped_t3_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .copied()
+            .flatten()
+        {
+            return cached;
+        }
+        let present = t3_userdata_dir(&self.home).is_dir()
             || self.executable_exists("t3")
             || t3_desktop_bundle_candidates(&self.home, &self.app_search_roots)
                 .iter()
-                .any(|candidate| desktop_candidate_exists(candidate))
+                .any(|candidate| desktop_candidate_exists(candidate));
+        let mut guard = self
+            .list_scoped_t3_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(slot) = guard.as_mut() {
+            *slot = Some(present);
+        }
+        present
     }
 
     fn adapter_available(&self, adapter: &dyn CliAdapter) -> bool {

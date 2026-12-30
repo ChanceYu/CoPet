@@ -1,4 +1,4 @@
-import boxImg from "@/assets/box.png";
+import boxImg from "@/assets/box-ui.webp";
 import type { Translator } from "../lib/settingsTypes";
 
 interface SettingsTipBoxProps {
@@ -20,7 +20,13 @@ export function SettingsTipBox({ t }: SettingsTipBoxProps) {
         </p>
       </div>
       <div aria-hidden="true" className="settings-tip-media">
-        <img alt="" className="settings-tip-img" draggable={false} src={boxImg} />
+        <img
+          alt=""
+          className="settings-tip-img"
+          decoding="async"
+          draggable={false}
+          src={boxImg}
+        />
       </div>
     </section>
   );

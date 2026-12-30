@@ -53,6 +53,7 @@
         "enable": true,
         "scope": [
           "$HOME/.copet/pets/**",
+          "$HOME/.copet/pet-previews/**",
           "$HOME/.copet/sounds/**",
           "$HOME/.copet/import-previews/**",
           "$HOME/.codex/pets/**",

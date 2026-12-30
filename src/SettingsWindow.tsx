@@ -5,7 +5,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
 import { toast } from "sonner";
 
-import copetLogoUrl from "./assets/logo.png";
+import copetLogoUrl from "./assets/logo-ui.webp";
 import { ErrorView, LoadingView } from "./components/AppShell";
 import { SettingsAboutSection } from "./components/SettingsAboutSection";
 import { SettingsAgentsSection } from "./components/SettingsAgentsSection";
@@ -42,6 +42,7 @@ const emptyPetSummaries: PetSummary[] = [];
 const isWindows = /windows/i.test(navigator.userAgent);
 
 const SETTINGS_PANEL_ID = "settings-section-panel";
+const SETTINGS_HIDDEN_EVENT = "copet-settings-window-hidden";
 
 const NAV_ITEMS: SettingsNavItem[] = [
   { id: "pets", icon: PawPrint, labelKey: "navPets" },
@@ -151,6 +152,7 @@ export function SettingsWindow() {
   const appState = useAppState();
   const [activeSection, setActiveSection] =
     useState<SettingsSectionId>(initialSettingsSection);
+  const [windowSessionKey, setWindowSessionKey] = useState(0);
   const isReady = loadState.status === "ready" && appState !== null;
   const { busyId: petBusyId } = useCodexPets();
   const isSelecting = useIsSelecting();
@@ -161,8 +163,13 @@ export function SettingsWindow() {
     toast.error(errorMessage, { id: "settings-load-error" });
   };
 
-  const { adapters, busyId: adapterBusyId } =
-    useAdapters(isReady && activeSection === "agents");
+  // Start loading adapters immediately when Agents is the active section —
+  // do not block behind get_app_state (pet/sound-pack discovery).
+  const {
+    adapters,
+    adaptersLoaded,
+    busyId: adapterBusyId,
+  } = useAdapters(activeSection === "agents");
   const petVisible = usePetVisible(
     isReady && activeSection === "preferences",
   );
@@ -171,7 +178,28 @@ export function SettingsWindow() {
     let dispose: (() => void) | undefined;
     let disposed = false;
     void listen<SettingsSectionId>("copet-navigate-to-section", (event) => {
-      setActiveSection(event.payload);
+      if (isSettingsSectionId(event.payload)) {
+        setActiveSection(event.payload);
+      }
+    }).then((cleanup) => {
+      if (disposed) {
+        cleanup();
+      } else {
+        dispose = cleanup;
+      }
+    });
+    return () => {
+      disposed = true;
+      dispose?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    let dispose: (() => void) | undefined;
+    let disposed = false;
+    void listen(SETTINGS_HIDDEN_EVENT, () => {
+      setActiveSection("pets");
+      setWindowSessionKey((prev) => prev + 1);
     }).then((cleanup) => {
       if (disposed) {
         cleanup();
@@ -233,6 +261,22 @@ export function SettingsWindow() {
       );
     }
 
+    if (activeSection === "agents") {
+      return (
+        <SettingsAgentsSection
+          adapterBusyId={adapterBusyId}
+          adapters={adapters}
+          adaptersLoaded={adaptersLoaded}
+          runAdapterAction={runAdapterAction}
+          t={t}
+        />
+      );
+    }
+
+    if (activeSection === "about") {
+      return <SettingsAboutSection t={t} />;
+    }
+
     if (!appState) {
       return <LoadingView embedded />;
     }
@@ -248,19 +292,11 @@ export function SettingsWindow() {
             currentPetId={currentPetId}
             installedPets={installedPets}
             isSelecting={isSelecting}
+            key={windowSessionKey}
             petBusyId={petBusyId}
             refreshPetLists={refreshPetLists}
             removePet={removePet}
             selectPet={selectPet}
-            t={t}
-          />
-        );
-      case "agents":
-        return (
-          <SettingsAgentsSection
-            adapterBusyId={adapterBusyId}
-            adapters={adapters}
-            runAdapterAction={runAdapterAction}
             t={t}
           />
         );
@@ -288,8 +324,6 @@ export function SettingsWindow() {
             t={t}
           />
         );
-      case "about":
-        return <SettingsAboutSection t={t} />;
     }
   };
 
@@ -310,6 +344,7 @@ export function SettingsWindow() {
               alt=""
               aria-hidden="true"
               className="settings-logo-image"
+              decoding="async"
               draggable={false}
               src={copetLogoUrl}
             />

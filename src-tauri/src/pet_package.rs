@@ -1,9 +1,13 @@
 use crate::sound_pack::collect_valid_sound_pack_sounds;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     env, fs,
+    io::Cursor,
     path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    time::UNIX_EPOCH,
 };
 
 pub const DEFAULT_FRAME_WIDTH: u32 = 192;
@@ -14,6 +18,7 @@ const SPRITE_V2_GRID_ROWS: u32 = 11;
 pub const MAX_PET_SOUND_BYTES: u64 = 16 * 1024 * 1024;
 pub const SYSTEM_PET_PREFIX: &str = "system:";
 pub const USER_PET_PREFIX: &str = "user:";
+static PREVIEW_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PetNamespace {
@@ -164,6 +169,8 @@ pub struct PetSummary {
     pub grid_rows: u32,
     pub built_in: bool,
     pub sprite_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sounds: Option<PetSounds>,
 }
@@ -172,6 +179,7 @@ pub struct PetSummary {
 pub struct PetPackage {
     pub manifest: PetManifest,
     pub sprite_path: PathBuf,
+    pub preview_path: Option<PathBuf>,
     pub sounds: Option<PetSounds>,
 }
 
@@ -199,6 +207,9 @@ impl PetPackage {
             grid_rows,
             built_in: matches!(namespace, PetNamespace::System),
             sprite_path: self.sprite_path.to_string_lossy().into_owned(),
+            preview_path: self
+                .preview_path
+                .map(|path| path.to_string_lossy().into_owned()),
             sounds: self.sounds,
         }
     }
@@ -240,6 +251,98 @@ pub fn find_sprite_path(dir: &Path) -> Option<PathBuf> {
     }
 
     None
+}
+
+pub fn find_preview_path(dir: &Path) -> Option<PathBuf> {
+    let webp = dir.join("preview.webp");
+    if webp.is_file() {
+        return Some(webp);
+    }
+
+    let png = dir.join("preview.png");
+    if png.is_file() {
+        return Some(png);
+    }
+
+    None
+}
+
+pub fn ensure_cached_preview(package: &PetPackage, cache_dir: &Path) -> Option<PathBuf> {
+    if let Some(existing) = package.preview_path.as_ref().filter(|path| path.is_file()) {
+        return Some(existing.clone());
+    }
+
+    let metadata = fs::metadata(&package.sprite_path).ok()?;
+    if !metadata.is_file() || metadata.len() == 0 {
+        return None;
+    }
+
+    let modified_nanos = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let ratio = package.manifest.sprite_pixel_ratio().unwrap_or(1);
+
+    let mut hasher = Sha256::new();
+    hasher.update(package.sprite_path.to_string_lossy().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(metadata.len().to_le_bytes());
+    hasher.update(modified_nanos.to_le_bytes());
+    hasher.update(package.manifest.frame_width.to_le_bytes());
+    hasher.update(package.manifest.frame_height.to_le_bytes());
+    hasher.update(ratio.to_le_bytes());
+    let digest = hasher.finalize();
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+
+    let cache_path = cache_dir.join(format!("{hex}.webp"));
+    if cache_path.is_file() {
+        return Some(cache_path);
+    }
+
+    let decoded = image::open(&package.sprite_path).ok()?;
+    let crop_w = package.manifest.frame_width.min(decoded.width()).max(1);
+    let crop_h = package.manifest.frame_height.min(decoded.height()).max(1);
+    let cropped = decoded.crop_imm(0, 0, crop_w, crop_h);
+    let logical_w = (crop_w / ratio).max(1);
+    let logical_h = (crop_h / ratio).max(1);
+    let preview_image = if logical_w < crop_w
+        || logical_h < crop_h
+        || logical_w > DEFAULT_FRAME_WIDTH
+        || logical_h > DEFAULT_FRAME_HEIGHT
+    {
+        cropped.resize(
+            logical_w.min(DEFAULT_FRAME_WIDTH),
+            logical_h.min(DEFAULT_FRAME_HEIGHT),
+            image::imageops::FilterType::Lanczos3,
+        )
+    } else {
+        cropped
+    };
+
+    let mut encoded = Cursor::new(Vec::new());
+    preview_image
+        .write_to(&mut encoded, image::ImageFormat::WebP)
+        .ok()?;
+    let bytes = encoded.into_inner();
+    if bytes.is_empty() {
+        return None;
+    }
+
+    fs::create_dir_all(cache_dir).ok()?;
+    let seq = PREVIEW_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = cache_dir.join(format!("{hex}.tmp.{}.{seq}.webp", std::process::id()));
+    if fs::write(&tmp_path, bytes).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return None;
+    }
+    if fs::rename(&tmp_path, &cache_path).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return cache_path.is_file().then_some(cache_path);
+    }
+
+    Some(cache_path)
 }
 
 pub fn collect_pet_sounds(manifest: &PetManifest, package_dir: &Path) -> Option<PetSounds> {
@@ -302,8 +405,11 @@ struct SoundPackManifest {
 
 fn collect_sound_pack_sounds(manifest: &PetManifest, package_dir: &Path) -> Option<PetSounds> {
     let pack_dir = sound_pack_dir(manifest, package_dir)?;
-    let pack: SoundPackManifest =
-        serde_json::from_slice(&fs::read(pack_dir.join("sound.json")).ok()?).ok()?;
+    let sound_json = pack_dir.join("sound.json");
+    if !sound_json.is_file() {
+        return None;
+    }
+    let pack: SoundPackManifest = serde_json::from_slice(&fs::read(sound_json).ok()?).ok()?;
     if pack.id != manifest.id {
         return None;
     }

@@ -12,6 +12,7 @@ export type PetSummary = {
   gridRows: number;
   builtIn: boolean;
   spritePath: string;
+  previewPath?: string;
   sounds?: PetSounds;
 };
 

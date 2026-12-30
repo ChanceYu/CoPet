@@ -12,6 +12,7 @@ export type PetSpriteProps = {
   composed: ComposedView;
   scale?: number;
   animated?: boolean;
+  usePreview?: boolean;
   inputHandlers?: InteractionHandlers;
   motionHandlers?: MotionHandlers;
 };
@@ -21,6 +22,7 @@ export function PetSprite({
   composed,
   scale = 1,
   animated = true,
+  usePreview = false,
   inputHandlers,
   motionHandlers,
 }: PetSpriteProps) {
@@ -74,19 +76,34 @@ export function PetSprite({
         onDoubleClick={handleDoubleClick}
         onPointerDown={handlePointerDown}
       >
-        <div
-          className="pet-sprite"
-          data-animated={animated}
-          data-pet-state={animation.id as PetStateId}
-          style={
-            {
-              "--sprite-url": `url("${convertFileSrc(pet.spritePath)}")`,
-              "--sprite-row": animation.row,
-              "--sprite-frames": animation.frames,
-              "--sprite-duration": `${animation.durationMs}ms`,
-            } as CSSProperties
-          }
-        />
+        {usePreview && !animated && pet.previewPath ? (
+          <img
+            alt=""
+            className="pet-sprite pet-sprite-preview"
+            data-animated="false"
+            data-pet-state={animation.id as PetStateId}
+            data-sprite-source="preview"
+            decoding="async"
+            draggable={false}
+            loading="lazy"
+            src={convertFileSrc(pet.previewPath)}
+          />
+        ) : (
+          <div
+            className="pet-sprite"
+            data-animated={animated}
+            data-pet-state={animation.id as PetStateId}
+            data-sprite-source="sheet"
+            style={
+              {
+                "--sprite-url": `url("${convertFileSrc(pet.spritePath)}")`,
+                "--sprite-row": animation.row,
+                "--sprite-frames": animation.frames,
+                "--sprite-duration": `${animation.durationMs}ms`,
+              } as CSSProperties
+            }
+          />
+        )}
       </div>
       {composed.emotionOverlay ? (
         <div

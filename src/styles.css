@@ -1893,6 +1893,40 @@ select {
   cursor: not-allowed;
 }
 
+.adapter-card-skeleton {
+  pointer-events: none;
+  cursor: default;
+}
+
+.adapter-skeleton-block,
+.adapter-skeleton-line,
+.adapter-skeleton-pill {
+  display: block;
+  background: hsl(var(--muted-foreground) / 0.1);
+}
+
+.adapter-skeleton-line {
+  border-radius: 4px;
+}
+
+.adapter-skeleton-title {
+  width: 96px;
+  height: 14px;
+}
+
+.adapter-skeleton-desc {
+  width: 220px;
+  max-width: 75%;
+  height: 12px;
+  margin-top: 3px;
+}
+
+.adapter-skeleton-pill {
+  width: 30px;
+  height: 18px;
+  border-radius: 999px;
+}
+
 .pet-toolbar {
   display: inline-flex;
   height: 30px;
@@ -2453,6 +2487,7 @@ select {
   display: grid;
   min-width: 0;
   place-items: center;
+  pointer-events: none;
 }
 
 .pet-card-copy {
@@ -2610,6 +2645,24 @@ select {
 
 .pet-sprite[data-animated="false"] {
   animation: none;
+}
+
+.pet-sprite.pet-sprite-preview {
+  position: static;
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background-image: none;
+  animation: none;
+  transform: none;
+  transition: none;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+.pet-card:not(:hover) .pet-sprite-frame {
+  filter: none;
 }
 
 .pet-window-stack .pet-sprite-frame {
